@@ -1,0 +1,233 @@
+package hook
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+var errUnresolved = errors.New("unresolved assignment, projection, role or token capacity; skipped disputed data")
+var errStale = errors.New("metadata or membership changed before patch")
+
+// Run handles one invocation. Errors contain only fixed diagnostics, not wire
+// messages, IDs, paths, context contents or token values.
+func Run(env func(string) string) error { return run(env, os.Getppid()) }
+
+func run(env func(string) string, parent int) error {
+	return runWithYield(env, parent, yieldCreation)
+}
+
+func yieldCreation(ctx context.Context) {
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
+func runWithYield(env func(string) string, parent int, yield func(context.Context)) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	event, err := invocation(env)
+	if err != nil {
+		return err
+	}
+	path := env("HERDR_SOCKET_PATH")
+	e, err := localEndpoint(path, parent)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	var pending space
+	var lockIdentity os.FileInfo
+	inspect := func(check func(snapshot) error) error {
+		held, err := lock(ctx, dir, path)
+		if err != nil {
+			return err
+		}
+		defer held.Close()
+		info, err := held.Stat()
+		if err != nil || lockIdentity != nil && !os.SameFile(lockIdentity, info) {
+			return errors.New("unsafe or busy session lock")
+		}
+		lockIdentity = info
+		e.guard = held.valid
+		s, err := e.snapshot(ctx)
+		if err != nil {
+			return fmt.Errorf("snapshot: %w", err)
+		}
+		return check(s)
+	}
+	err = inspect(func(s snapshot) error {
+		pending = pendingCreation(s, event)
+		if pending.ID != "" {
+			return nil
+		}
+		return e.reconcile(ctx, &event, s)
+	})
+	if err != nil || pending.ID == "" {
+		return err
+	}
+	// Let the independently validated workspace hook take the lock first.
+	yield(ctx)
+	if ctx.Err() != nil {
+		return errUnresolved
+	}
+	return inspect(func(s snapshot) error {
+		if !creationTarget(s, event) || !sameTree(pending.Tree, s.spaces[pending.ID].Tree) {
+			return errUnresolved
+		}
+		_, assigned := parseState(s.spaces[pending.ID].Tokens[stateKey])
+		patches, warn := plan(s, &event)
+		if !assigned || warn || len(patches) != 0 {
+			return errUnresolved
+		}
+		return nil
+	})
+}
+
+// Refresh reconciles one confirmed local session without event evidence.
+// The caller supplies the intended socket and expected parent PID.
+func Refresh(ctx context.Context, socket string, peer int) error {
+	return manual(ctx, socket, peer, false, func(s snapshot) ([]patch, bool) { return plan(s, nil) })
+}
+
+func manual(ctx context.Context, socket string, peer int, discover bool, planner func(snapshot) ([]patch, bool)) error {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if discover {
+		peer = os.Getpid() // Only CLI learns its peer; Actions/hooks keep their expected parent.
+	}
+	e, err := localEndpoint(socket, peer)
+	if err != nil {
+		return err
+	}
+	if discover {
+		conn, err := e.connect(ctx, true)
+		if err != nil {
+			return err
+		}
+		conn.Close()
+	}
+	held, err := lock(ctx, filepath.Dir(socket), socket)
+	if err != nil {
+		return err
+	}
+	defer held.Close()
+	e.guard = held.valid
+	s, err := e.snapshot(ctx)
+	if err != nil {
+		return fmt.Errorf("snapshot: %w", err)
+	}
+	return e.applyPlan(ctx, nil, s, planner)
+}
+
+func (e *endpoint) reconcile(ctx context.Context, event *event, s snapshot) error {
+	return e.applyPlan(ctx, event, s, func(s snapshot) ([]patch, bool) { return plan(s, event) })
+}
+
+func (e *endpoint) applyPlan(ctx context.Context, event *event, s snapshot, planner func(snapshot) ([]patch, bool)) error {
+	writes, replans := 0, 0
+	finish := func(err error) error {
+		if writes == 0 {
+			return err
+		}
+		return fmt.Errorf("reconciliation incomplete after confirmed writes: %w", err)
+	}
+	for {
+		patches, warn := planner(s)
+		if event == nil && warn {
+			return errUnresolved
+		}
+		restart := false
+		for _, p := range patches {
+			fresh, err := e.snapshot(ctx)
+			if err != nil {
+				return finish(fmt.Errorf("prepatch snapshot: %w", err))
+			}
+			if !equal(s, fresh) {
+				return finish(errStale)
+			}
+			var reply struct{ Type string }
+			err = e.rpc(ctx, p.kind+".report_metadata", map[string]any{p.kind + "_id": p.id, "source": "herdr-workspace-badges", "tokens": p.changes}, &reply)
+			if err == nil && reply.Type != "ok" {
+				err = errWire
+			}
+			if err != nil {
+				if errors.Is(err, errEndpoint) {
+					return finish(errors.New("API disconnected or changed; patch outcome unknown"))
+				}
+				observed, readErr := e.snapshot(ctx)
+				if readErr != nil {
+					return finish(errors.New("patch failed; readback unavailable"))
+				}
+				if event != nil && err == rpcError(p.kind+"_not_found") && contains(s, p) && !contains(observed, p) {
+					if replans >= 2 {
+						return finish(errors.New("disappearance replan limit reached"))
+					}
+					s = observed
+					replans++
+					restart = true
+					break
+				}
+				return finish(errors.New("patch failed; state reread, no rollback"))
+			}
+			writes++
+			accept(&s, p)
+		}
+		if restart {
+			continue
+		}
+		if len(patches) > 0 {
+			got, err := e.snapshot(ctx)
+			if err != nil {
+				return finish(fmt.Errorf("readback: %w", err))
+			}
+			if !equal(s, got) {
+				return finish(errors.New("patch readback differed from expected state"))
+			}
+		}
+		if warn {
+			return finish(errUnresolved)
+		}
+		return nil
+	}
+}
+
+func contains(s snapshot, p patch) bool {
+	if p.kind == "pane" {
+		return s.panes[p.id].ID != ""
+	}
+	return s.spaces[p.id].ID != ""
+}
+
+func accept(s *snapshot, p patch) {
+	apply := func(t tokens) tokens {
+		t = maps.Clone(t)
+		if t == nil {
+			t = make(tokens)
+		}
+		for k, v := range p.changes {
+			if v == nil {
+				delete(t, k)
+			} else {
+				t[k] = *v
+			}
+		}
+		return t
+	}
+	if p.kind == "pane" {
+		item := s.panes[p.id]
+		item.Tokens = apply(item.Tokens)
+		s.panes[p.id] = item
+	} else {
+		item := s.spaces[p.id]
+		item.Tokens = apply(item.Tokens)
+		s.spaces[p.id] = item
+	}
+}

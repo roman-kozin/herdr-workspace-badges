@@ -1,0 +1,5 @@
+/.pi/*
+!/.pi/agents/
+/.pi/agents/*
+!/.pi/agents/reviewer.md
+/.pi/projects/
