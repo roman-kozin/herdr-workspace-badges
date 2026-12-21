@@ -26,6 +26,7 @@ type endpoint struct {
 	parent, sequence int
 	guard            func() bool
 	failed           bool
+	malformed        bool
 }
 
 func localEndpoint(path string, peer int) (endpoint, error) {
@@ -141,6 +142,9 @@ func (e rpcError) Error() string { return string(e) }
 
 // connect never retries: a new connection is only the next one-shot RPC.
 func (e *endpoint) connect(ctx context.Context, discover bool) (*net.UnixConn, error) {
+	if ctx.Err() != nil {
+		return nil, errEndpoint
+	}
 	if err := e.check(); err != nil {
 		return nil, err
 	}
@@ -158,7 +162,7 @@ func (e *endpoint) connect(ctx context.Context, discover bool) (*net.UnixConn, e
 	var pid int
 	var peerErr error
 	if raw.Control(func(fd uintptr) { pid, peerErr = peerPID(int(fd)) }) != nil || peerErr != nil || pid <= 1 ||
-		!discover && pid != e.parent || e.check() != nil || conn.SetDeadline(deadline) != nil {
+		!discover && pid != e.parent || e.check() != nil || ctx.Err() != nil || conn.SetDeadline(deadline) != nil {
 		conn.Close()
 		return nil, errEndpoint
 	}

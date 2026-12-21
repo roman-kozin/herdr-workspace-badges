@@ -25,7 +25,7 @@ var doctorMessages = map[string]string{
 	"duplicate":             "The marker can render repeatedly. Keep one occurrence in this layout.",
 	"missing_marker_config": "This marker cannot render in this layout. Add one occurrence.",
 	"endpoint":              "The local API endpoint could not be verified. Select the intended API socket and retry.",
-	"snapshot":              "A complete Herdr 0.9.5 (protocol 22) snapshot was not accepted. Verify the running version and retry.",
+	"snapshot":              "A complete Herdr API snapshot was not accepted. Verify the local session and retry.",
 	"ambiguous_worktree":    "Multiple primary Workspaces prevent inheritance. Review the Worktree grouping; do not overwrite marks.",
 	"invalid_marker_set":    "Unexpected or multiple reserved marker keys prevent a safe match. Review the reserved metadata with its writer.",
 	"residual_marker":       "A visible marker has no eligible assignment here. Review ownership before changing it.",
@@ -62,7 +62,10 @@ func runDoctor(out io.Writer, env func(string) string, lookup func(string) (stri
 	section := func(title, scope, problem string, findings int, details func(func(string, string, string))) {
 		fmt.Fprintf(&report, "%s (%s)\n", title, scope)
 		if problem != "" {
-			fmt.Fprintf(&report, "UNCHECKED: %s\n", doctorMessages[problem])
+			if message, ok := doctorMessages[problem]; ok {
+				problem = message
+			}
+			fmt.Fprintf(&report, "UNCHECKED: %s\n", problem)
 			failed = true
 			return
 		}

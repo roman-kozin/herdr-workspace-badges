@@ -37,7 +37,10 @@ func Inspect(ctx context.Context, socket string, peer int, discover bool) ([]Iss
 		conn.Close()
 	}
 	s, err := e.snapshot(ctx)
+	var mismatch protocolMismatch
 	switch {
+	case errors.As(err, &mismatch):
+		return nil, mismatch.Error()
 	case errors.Is(err, errEndpoint):
 		return nil, "endpoint"
 	case err != nil:

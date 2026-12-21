@@ -28,7 +28,7 @@ func TestDoctorRejectsMixedActionContext(t *testing.T) {
 }
 
 func TestDoctorReport(t *testing.T) {
-	for _, mode := range []string{"cli", "action", "wrong-peer", "rpc-error", "bad-config", "missing-config"} {
+	for _, mode := range []string{"cli", "action", "wrong-peer", "rpc-error", "mismatch", "bad-config", "missing-config"} {
 		t.Run(mode, func(t *testing.T) {
 			base, err := filepath.EvalSymlinks("/tmp")
 			if err != nil {
@@ -92,8 +92,12 @@ func TestDoctorReport(t *testing.T) {
 						done <- errors.New("unexpected request")
 						return
 					}
+					version, protocol := "0.9.5", 22
+					if mode == "mismatch" {
+						version, protocol = "0.9.6", 23
+					}
 					reply := map[string]any{"id": req.ID, "result": map[string]any{"type": "session_snapshot", "snapshot": map[string]any{
-						"version": "0.9.5", "protocol": 22, "workspaces": []any{}, "panes": []any{}, "tabs": []any{},
+						"version": version, "protocol": protocol, "workspaces": []any{}, "panes": []any{}, "tabs": []any{},
 					}}}
 					if mode == "rpc-error" {
 						delete(reply, "result")
@@ -133,6 +137,9 @@ func TestDoctorReport(t *testing.T) {
 				t.Fatal(err)
 			}
 			report := out.String()
+			if mode == "mismatch" && !strings.Contains(report, "UNCHECKED: unsupported Herdr API protocol: expected 22, got 23; update the plugin\n") {
+				t.Fatal(report)
+			}
 			if strings.Contains(report, "private-") || strings.Contains(report, dir) || strings.Count(report, "OK:") != want {
 				t.Fatalf("unexpected report: %q", report)
 			}

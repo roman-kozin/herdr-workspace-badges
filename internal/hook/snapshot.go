@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -12,6 +13,13 @@ import (
 
 const stateKey = "wsb_state"
 const maxTokens = 32
+const snapshotProtocol = 22
+
+const versionNumber = `(0|[1-9][0-9]*)`
+const prereleaseID = `(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)`
+
+var releaseVersion = regexp.MustCompile(`^` + versionNumber + `\.` + versionNumber + `\.` + versionNumber +
+	`(-` + prereleaseID + `(\.` + prereleaseID + `)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`)
 
 type tokens map[string]string
 
@@ -82,7 +90,7 @@ func (e *endpoint) snapshot(ctx context.Context) (snapshot, error) {
 		return snapshot{}, err
 	}
 	r := reply.Snapshot
-	if reply.Type != "session_snapshot" || r.Version != "0.9.5" || r.Protocol != 22 || r.Workspaces == nil || r.Panes == nil || r.Tabs == nil {
+	if reply.Type != "session_snapshot" || !releaseVersion.MatchString(r.Version) || r.Protocol <= 0 || r.Workspaces == nil || r.Panes == nil || r.Tabs == nil {
 		return snapshot{}, errWire
 	}
 	s := snapshot{make(map[string]space), make(map[string]pane), make(map[string]tab)}
@@ -112,6 +120,9 @@ func (e *endpoint) snapshot(ctx context.Context) (snapshot, error) {
 		if counts[id] != *w.Count {
 			return snapshot{}, errWire
 		}
+	}
+	if r.Protocol != snapshotProtocol {
+		return snapshot{}, protocolMismatch{actual: r.Protocol}
 	}
 	return s, nil
 }

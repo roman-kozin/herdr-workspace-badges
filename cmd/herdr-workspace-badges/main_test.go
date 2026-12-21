@@ -39,6 +39,8 @@ func TestDispatch(t *testing.T) {
 		{"clear no socket", []string{"badges", "clear"}, map[string]string{"HERDR_PLUGIN_ACTION_ID": "clear", "HERDR_PLUGIN_CONTEXT_JSON": `{"correlation_id":"request"}`}, "unsafe, changed or disconnected API endpoint"},
 		{"no action", []string{"badges", "refresh"}, nil, "invalid Refresh action context"},
 		{"malformed", []string{"badges", "refresh"}, map[string]string{"HERDR_PLUGIN_ACTION_ID": "refresh", "HERDR_PLUGIN_CONTEXT_JSON": "private"}, "invalid Refresh action context"},
+		{"ambiguous action", []string{"badges", "refresh"}, map[string]string{"HERDR_PLUGIN_ACTION_ID": "refresh", "HERDR_PLUGIN_CONTEXT_JSON": `{"correlation_id":"first","correlation_id":"second"}`}, "invalid Refresh action context"},
+		{"mixed action", []string{"badges", "refresh"}, map[string]string{"HERDR_PLUGIN_ACTION_ID": "refresh", "HERDR_PLUGIN_CONTEXT_JSON": `{"correlation_id":"request"}`, "HERDR_PLUGIN_EVENT_JSON": `{}`}, "invalid Refresh action context"},
 		{"no socket", []string{"badges", "refresh"}, map[string]string{"HERDR_PLUGIN_ACTION_ID": "refresh", "HERDR_PLUGIN_CONTEXT_JSON": `{"correlation_id":"request"}`}, "unsafe, changed or disconnected API endpoint"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -94,11 +96,21 @@ func TestResetPipeExec(t *testing.T) {
 
 func TestClearActionCallsRealOperation(t *testing.T) {
 	for _, mode := range []string{"action", "cli", "cli-all"} {
-		t.Run(mode, func(t *testing.T) { clearEntryTest(t, mode) })
+		t.Run(mode, func(t *testing.T) { clearEntryTest(t, mode, "0.9.5", 22) })
 	}
 }
 
-func clearEntryTest(t *testing.T, mode string) {
+func TestClearCLICompatibility(t *testing.T) {
+	if os.Getenv("WSB_COMPAT_CLI_CHILD") == "1" {
+		os.Args = []string{"herdr-workspace-badges", "clear"}
+		main()
+		return
+	}
+	t.Run("same protocol", func(t *testing.T) { clearEntryTest(t, "exec", "0.9.6", 22) })
+	t.Run("unsupported protocol", func(t *testing.T) { clearEntryTest(t, "exec", "0.9.6", 23) })
+}
+
+func clearEntryTest(t *testing.T, mode, version string, protocol int) {
 	base, err := filepath.EvalSymlinks("/tmp")
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +153,7 @@ func clearEntryTest(t *testing.T, mode string) {
 		}
 		done <- json.NewEncoder(conn).Encode(map[string]any{"id": request.ID, "result": map[string]any{
 			"type": "session_snapshot", "snapshot": map[string]any{
-				"version": "0.9.5", "protocol": 22,
+				"version": version, "protocol": protocol,
 				"workspaces": []any{}, "panes": []any{}, "tabs": []any{},
 			},
 		}})
@@ -156,7 +168,20 @@ func clearEntryTest(t *testing.T, mode string) {
 	if mode == "cli-all" {
 		argv = append(argv, "--all")
 	}
-	if err := run(argv, func(k string) string { return env[k] }, parent); err != nil {
+	if mode == "exec" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestClearCLICompatibility$")
+		cmd.Env = []string{"WSB_COMPAT_CLI_CHILD=1", "HERDR_SOCKET_PATH=" + path}
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if protocol == 22 {
+			if err != nil || stderr.Len() != 0 {
+				t.Fatalf("err=%v stderr=%q", err, stderr.String())
+			}
+		} else if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || stderr.String() != "badges: snapshot: unsupported Herdr API protocol: expected 22, got 23; update the plugin\n" {
+			t.Fatalf("err=%v stderr=%q", err, stderr.String())
+		}
+	} else if err := run(argv, func(k string) string { return env[k] }, parent); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil {

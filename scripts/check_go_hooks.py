@@ -35,7 +35,7 @@ def require(ok, tag):
 
 
 def reason(exc):
-    if isinstance(exc, StandError):
+    if isinstance(exc, (StandError, bench.ProtocolMismatch)):
         return str(exc)
     if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
         return "timeout"
@@ -418,8 +418,6 @@ def wait_refresh_phase(s, before, binary, read, *, action=None, name="refresh", 
 
 
 def refresh_view(data):
-    require(data.get("version") == "0.9.5" and type(data.get("protocol")) is int
-            and data["protocol"] == 22, "refresh-snapshot-version")
     view = {}
     for kind, field in (("workspaces", "workspace_id"), ("panes", "pane_id"), ("tabs", "tab_id")):
         require(isinstance(data.get(kind), list), "refresh-snapshot-list")
@@ -829,27 +827,27 @@ def run(herdr, go, scenario="smoke", *, pty=False):
         config.mkdir(mode=0o700)
         (config / "config.toml").write_text(doctor_config(bench.CONFIG) if scenario == "doctor" else bench.CONFIG,
                                              encoding="ascii")
-        bench.preflight(herdr, env, root)
+        version = bench.preflight(herdr, env, root)
         if scenario == "doctor":
             checked = subprocess.run([str(herdr), "config", "check"], cwd=root, env=env,
                                      stdin=subprocess.DEVNULL, capture_output=True, timeout=6, check=False)
             require(checked.returncode == 0, "doctor-native-config-baseline")
         stage = "server-ready"
-        session = bench.Session(herdr, root, env, "G")
+        session = bench.Session(herdr, root, env, "G", version)
         session.ready()
         pid = session.process.pid
         bench.require(os.getpgid(pid) == os.getsid(pid) == pid != os.getpgrp(), "server-group")
         if scenario == "clear-cycle":
             import check_clear_cycle
 
-            secondary = bench.Session(herdr, root, env, "B")
+            secondary = bench.Session(herdr, root, env, "B", version)
             secondary.ready()
             stage = "clear-cycle"
             check_clear_cycle.exercise(session, secondary, binary)
         elif scenario == "reset":
             import check_reset
 
-            secondary = bench.Session(herdr, root, env, "B")
+            secondary = bench.Session(herdr, root, env, "B", version)
             secondary.ready()
             stage = "reset"
             check_reset.exercise(session, secondary, binary, deadline, pty=pty)
@@ -915,7 +913,7 @@ def stop_pair(*sessions):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr 0.9.5")
+    parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr (tested baseline: 0.9.5)")
     parser.add_argument("go", type=Path, help="absolute path to local Go compiler")
     parser.add_argument("--scenario", choices=("smoke", "startup", "linked", "burst", "refresh", "clear", "clear-cli", "clear-cycle", "doctor", "reset"), default="smoke")
     parser.add_argument("--pty", action="store_true", help="private automated TTY for --scenario reset only")

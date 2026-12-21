@@ -90,6 +90,7 @@ def endpoint(folder, *, hook):
                       "unexpected plugin or pane environment")
     session = bench.Session.__new__(bench.Session)
     session.root, session.label, session.paths = root, "unlink probe", paths
+    session.version = grant["version"]
     session.process = cast(Any, SimpleNamespace(pid=pid, poll=lambda: None))
     session.sockets = [tuple(item) for item in grant["sockets"]]
     bench.require(session.socket_identities() == session.sockets, "probe socket replaced")
@@ -231,7 +232,7 @@ def experiment(generations, binary, python, env):
     path = life.register(session, python, build_manifest=manifest, extra_script="check_uninstall.py")
     folder = path.parent
     publish(folder, "probe.json", {"session": session.name, "pid": session.process.pid, "sockets": session.sockets,
-                                   "nonce": generations.nonce, "target": target})
+                                   "nonce": generations.nonce, "target": target, "version": session.version})
     bench.require(not logs(session), "unexpected hook before trigger")
     wid, pid = create(session)
     baseline.update({("workspace", wid): {}, ("pane", pid): {}})
@@ -279,7 +280,7 @@ def experiment(generations, binary, python, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr 0.9.5")
+    parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr (tested baseline: 0.9.5)")
     args = parser.parse_args()
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, bench.interrupt)

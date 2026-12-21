@@ -187,7 +187,7 @@ def hook():
     pid = cfg["pid"]
     bench.require(pid > 1 and os.getpgrp() == os.getsid(0) == pid, "hook outside server process group")
     session = bench.Session.__new__(bench.Session)
-    session.root, session.label = root, "hook"
+    session.root, session.label, session.version = root, "hook", cfg["version"]
     session.process = cast(Any, SimpleNamespace(pid=pid, poll=lambda: None))
     session.paths = [root / "c" / "herdr" / "sessions" / cfg["name"] / name
                      for name in ("herdr.sock", "herdr-client.sock")]
@@ -239,7 +239,8 @@ def register(session, python, stress=False):
         shutil.copyfile(Path(__file__).resolve().with_name(name), folder / name)
     (folder / "lock").touch(mode=0o600)
     (folder / "endpoint.json").write_text(json.dumps({"pid": session.process.pid, "name": session.name,
-                                                     "sockets": session.sockets, "stress": stress}), encoding="ascii")
+                                                     "sockets": session.sockets, "version": session.version,
+                                                     "stress": stress}), encoding="ascii")
     path = folder / "herdr-plugin.toml"
     path.write_text(manifest(python, folder, stress), encoding="utf-8")
     private_path(root, path)
@@ -638,8 +639,8 @@ def run(binary, stress=False):
         config = root / "c" / "herdr"
         config.mkdir(mode=0o700)
         (config / "config.toml").write_text(CONFIG, encoding="ascii")
-        bench.preflight(binary, env, root)
-        session = bench.Session(binary, root, env, "H")
+        version = bench.preflight(binary, env, root)
+        session = bench.Session(binary, root, env, "H", version)
         session.ready()
         pid = session.process.pid
         bench.require(os.getpgid(pid) == os.getsid(pid) == pid and pid != os.getpgrp(), "server group not isolated")
@@ -663,7 +664,7 @@ def run(binary, stress=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr 0.9.5")
+    parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr (tested baseline: 0.9.5)")
     parser.add_argument("--stress", action="store_true", help="fixed bursts and a deliberate missed reconciliation")
     args = parser.parse_args()
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):

@@ -255,7 +255,7 @@ def preview(session, mode, scene, variant=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr 0.9.5")
+    parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr (tested baseline: 0.9.5)")
     parser.add_argument("--mode", choices=MODES, default="marker", help="sidebar layout; default: marker")
     parser.add_argument("--scene", choices=("small", "scale"), default="small", help="fixture; default: small")
     parser.add_argument("--variant", choices=tuple(VARIANTS), help="visual comparison, only with --scene scale")

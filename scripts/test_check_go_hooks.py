@@ -31,6 +31,51 @@ def setUpModule():
     guard.start()
 
 
+class CompatibilityTests(unittest.TestCase):
+    def test_binary_version_and_ping(self):
+        bench = go.bench
+        for version in ('0.9.5', '0.9.6'):
+            with (self.subTest(version=version),
+                  patch.object(bench.subprocess, 'run', return_value=SimpleNamespace(
+                      stdout=f'herdr {version}\n'.encode(), returncode=0)) as run):
+                s = bench.Session.__new__(bench.Session)
+                s.version = bench.binary_version(BINARY, {}, BINARY.parent)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0], [str(BINARY), '--version'])
+                self.assertEqual(s.version, version)
+                with patch.object(s, 'rpc', return_value={'type': 'pong', 'version': version}):
+                    s.check_ping()
+                for reply in ({'type': 'wrong', 'version': version}, {'type': 'pong', 'version': '1.0.0'}):
+                    with patch.object(s, 'rpc', return_value=reply), self.assertRaises(bench.CheckError):
+                        s.check_ping()
+        for stdout in (b'herdr \n', b'herdr 0.9.6\nprivate', b'herdr v0.9.6\n', b'herdr \xff\n'):
+            with (patch.object(bench.subprocess, 'run', return_value=SimpleNamespace(stdout=stdout, returncode=0)),
+                  self.assertRaisesRegex(bench.CheckError, '^invalid Herdr binary version$')):
+                bench.binary_version(BINARY, {}, BINARY.parent)
+
+    def test_snapshot_and_envelope_validation(self):
+        bench = go.bench
+        for version, protocol, message in (
+                ('0.9.6', 22, None), ('0.9.5', 22, 'did not match'),
+                ('0.9.6', 23, 'expected 22, got 23; update the plugin'),
+                ('private payload', 23, 'invalid version'), ('0.9.6', None, 'invalid version'),
+                ('0.9.6', True, 'invalid version'), ('0.9.6', 23.0, 'invalid version'),
+                ('0.9.6', '23', 'invalid version'), ('0.9.6', -23, 'invalid version')):
+            with self.subTest(version=version, protocol=protocol):
+                data = {'version': version, 'protocol': protocol, 'workspaces': [], 'panes': [], 'tabs': []}
+                s = SimpleNamespace(version='0.9.6', rpc=Mock(return_value={'type': 'session_snapshot', 'snapshot': data}))
+                if message:
+                    with self.assertRaisesRegex(bench.CheckError, message):
+                        bench.snapshot(s)
+                else:
+                    self.assertEqual(bench.snapshot(s), data)
+        for line in (b'{"id":"x","result":{"protocol":22,"Protocol":23}}',
+                     b'{"id":"x","result":{},"error":{}}', b'{"id":"y","result":{}}',
+                     b'{"id":"x","result":{"protocol":NaN}}', b'not JSON'):
+            with self.assertRaises(bench.CheckError):
+                bench.decode_reply(line, 'x', 'session.snapshot')
+
+
 class ResetTests(unittest.TestCase):
     def test_pty_prompt_and_cleanup(self):
         target = Path('/private/probe/a.sock')
@@ -191,7 +236,7 @@ class ResetTests(unittest.TestCase):
                     )
                     for owner, attr, result in replacements:
                         stack.enter_context(patch.object(owner, attr, return_value=result))
-                    preflight = stack.enter_context(patch.object(go.bench, 'preflight'))
+                    preflight = stack.enter_context(patch.object(go.bench, 'preflight', return_value='0.9.6'))
                     stack.enter_context(patch.object(go, 'executable', side_effect=lambda path: path))
                     inherited = {'HERDR_SOCKET_PATH': '/live', 'HOME': '/live', 'LC_ALL': 'hostile'} if pty else {}
                     stack.enter_context(patch.dict(go.os.environ, {'TERM_PROGRAM': 'ghostty', **inherited}, clear=True))
@@ -203,6 +248,7 @@ class ResetTests(unittest.TestCase):
                     cleanup = stack.enter_context(patch.object(go, 'cleanup'))
                     self.assertEqual(go.run(BINARY, BINARY, 'reset', pty=pty), 1)
                     preflight.assert_called_once()
+                    self.assertEqual([c.args[4] for c in sessions.call_args_list], ['0.9.6', '0.9.6'])
                     if pty:
                         self.assertEqual(len(child.call_args_list), 1)
                         self.assertEqual(len(sessions.call_args_list), 2)

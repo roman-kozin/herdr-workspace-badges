@@ -102,7 +102,10 @@ def join(binary, root, role):
             bench.require(bench.identity(binary.stat()) == tuple(grant["binary"])
                           and session.socket_identities() == session.sockets, "client endpoint or binary replaced")
 
-        bench.require(session.rpc("ping").get("version") == bench.VERSION, "unexpected server version")
+        session.version = bench.binary_version(binary, session.env, root)
+        bench.require(session.version == grant["version"], "client binary version changed")
+        watch()
+        session.check_ping()
         print(f"Client {role}: observe only; detach with Ctrl+B, then q when requested.", flush=True)
         attach(session, seconds=420, watch=watch)
         channel.sendall(b"D")  # The direct child was reaped and the terminal restored.
@@ -156,7 +159,7 @@ def admit(listener, stack, session, role, binary_id, previous=()):
     with (session.root / f"client-{role}.pending").open("x", encoding="ascii"):
         pass
     grant = {"driver": os.getpid(), "role": role, "binary": binary_id, "name": session.name,
-             "pid": session.process.pid, "sockets": session.sockets}
+             "pid": session.process.pid, "sockets": session.sockets, "version": session.version}
     channel.sendall(json.dumps(grant).encode("ascii") + b"\n")
     return channel
 
@@ -303,7 +306,7 @@ def verify_cleanup(session):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr 0.9.5")
+    parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr (tested baseline: 0.9.5)")
     parser.add_argument("--join", type=Path, help="private path printed by the coordinator")
     parser.add_argument("--role", choices=("A", "B"))
     args = parser.parse_args()

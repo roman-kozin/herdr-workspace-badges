@@ -14,6 +14,16 @@ type event struct {
 	previousPane, previousWorkspace string
 }
 
+// ValidAction checks the context before an Action can use the expected parent peer.
+func ValidAction(env func(string) string, name string) bool {
+	var c struct {
+		Correlation string `json:"correlation_id"`
+	}
+	raw := env("HERDR_PLUGIN_CONTEXT_JSON")
+	return env("HERDR_PLUGIN_ACTION_ID") == name && env("HERDR_PLUGIN_EVENT") == "" &&
+		env("HERDR_PLUGIN_EVENT_JSON") == "" && len(raw) <= 1<<20 && decode([]byte(raw), &c) == nil && c.Correlation != ""
+}
+
 func invocation(env func(string) string) (event, error) {
 	name := env("HERDR_PLUGIN_EVENT")
 	var e event
@@ -34,7 +44,7 @@ func invocation(env func(string) string) (event, error) {
 	}
 	raw = env("HERDR_PLUGIN_EVENT_JSON")
 	if name == "startup" {
-		if c.Source != "startup" || c.Correlation != "plugin.startup" || raw != "" {
+		if c.Source != "startup" || c.Correlation != "plugin.startup" || raw != "" || env("HERDR_PLUGIN_ACTION_ID") != "" {
 			return event{}, errEvent
 		}
 		return e, nil

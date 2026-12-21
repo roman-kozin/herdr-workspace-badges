@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -41,12 +40,7 @@ func run(argv []string, env func(string) string, parent int) error {
 		}
 		fallthrough
 	case len(argv) == 2 && argv[1] == "refresh":
-		var invocation struct {
-			Correlation string `json:"correlation_id"`
-		}
-		raw := env("HERDR_PLUGIN_CONTEXT_JSON")
-		if env("HERDR_PLUGIN_ACTION_ID") != argv[1] || env("HERDR_PLUGIN_EVENT") != "" ||
-			len(raw) > 1<<20 || json.Unmarshal([]byte(raw), &invocation) != nil || invocation.Correlation == "" {
+		if !hook.ValidAction(env, argv[1]) {
 			if argv[1] == "clear" {
 				return errors.New("invalid Clear action context")
 			}

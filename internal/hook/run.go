@@ -42,6 +42,9 @@ func runWithYield(env func(string) string, parent int, yield func(context.Contex
 	if err != nil {
 		return err
 	}
+	if event.name == "startup" {
+		return e.withLockedSnapshot(ctx, true, func(s snapshot) error { return e.reconcile(ctx, &event, s) })
+	}
 	dir := filepath.Dir(path)
 	var pending space
 	var lockIdentity os.FileInfo
@@ -91,13 +94,13 @@ func runWithYield(env func(string) string, parent int, yield func(context.Contex
 	})
 }
 
-// Refresh reconciles one confirmed local session without event evidence.
+// Refresh handles the validated Plugin Action in one confirmed local session.
 // The caller supplies the intended socket and expected parent PID.
 func Refresh(ctx context.Context, socket string, peer int) error {
-	return manual(ctx, socket, peer, false, func(s snapshot) ([]patch, bool) { return plan(s, nil) })
+	return manual(ctx, socket, peer, false, true, func(s snapshot) ([]patch, bool) { return plan(s, nil) })
 }
 
-func manual(ctx context.Context, socket string, peer int, discover bool, planner func(snapshot) ([]patch, bool)) error {
+func manual(ctx context.Context, socket string, peer int, discover, notify bool, planner func(snapshot) ([]patch, bool)) error {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	if discover {
@@ -114,19 +117,25 @@ func manual(ctx context.Context, socket string, peer int, discover bool, planner
 		}
 		conn.Close()
 	}
-	return e.withLockedSnapshot(ctx, func(s snapshot) error {
+	return e.withLockedSnapshot(ctx, notify, func(s snapshot) error {
 		return e.applyPlan(ctx, nil, s, planner, false)
 	})
 }
 
-func (e *endpoint) withLockedSnapshot(ctx context.Context, apply func(snapshot) error) error {
+func (e *endpoint) withLockedSnapshot(ctx context.Context, notify bool, apply func(snapshot) error) (result error) {
 	held, err := lock(ctx, filepath.Dir(e.path), e.path)
 	if err != nil {
 		return err
 	}
-	defer held.Close()
 	e.guard = held.valid
-	defer func() { e.guard = nil }()
+	defer func() {
+		eligible := notify && held.valid()
+		closed := held.Close() == nil
+		e.guard = nil
+		if eligible && closed {
+			e.notifyMismatch(ctx, result)
+		}
+	}()
 	s, err := e.snapshot(ctx)
 	if err != nil {
 		return fmt.Errorf("snapshot: %w", err)
@@ -145,15 +154,18 @@ func (e *endpoint) applyPlan(ctx context.Context, event *event, s snapshot, plan
 		if reset && attempted {
 			return fmt.Errorf("Reset incomplete after a write was attempted; outcome may be partial or unknown: %w", err)
 		}
-		if writes == 0 {
-			return err
+		if writes > 0 {
+			return fmt.Errorf("reconciliation incomplete after confirmed writes; outcome may be partial or unknown: %w", err)
 		}
-		return fmt.Errorf("reconciliation incomplete after confirmed writes: %w", err)
+		if attempted {
+			return fmt.Errorf("reconciliation incomplete after a write was attempted; outcome may be partial or unknown: %w", err)
+		}
+		return err
 	}
 	for {
 		patches, warn := planner(s)
 		if event == nil && warn {
-			return errUnresolved
+			return finish(errUnresolved)
 		}
 		restart := false
 		for _, p := range patches {
@@ -174,9 +186,11 @@ func (e *endpoint) applyPlan(ctx context.Context, event *event, s snapshot, plan
 				if errors.Is(err, errEndpoint) {
 					return finish(errors.New("API disconnected or changed; patch outcome unknown"))
 				}
+				// Report a later mismatch, but don't notify after an invalid reply.
+				e.malformed = errors.Is(err, errWire)
 				observed, readErr := e.snapshot(ctx)
 				if readErr != nil {
-					return finish(errors.New("patch failed; readback unavailable"))
+					return finish(fmt.Errorf("patch failed; readback unavailable: %w", readErr))
 				}
 				if event != nil && err == rpcError(p.kind+"_not_found") && contains(s, p) && !contains(observed, p) {
 					if replans >= 2 {

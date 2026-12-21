@@ -17,7 +17,11 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "0.9.5"
+PROTOCOL = 22
+VERSION_NUMBER = r"(?:0|[1-9][0-9]*)"
+PRERELEASE_ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+RELEASE = re.compile(rf"{VERSION_NUMBER}\.{VERSION_NUMBER}\.{VERSION_NUMBER}"
+                     rf"(?:-{PRERELEASE_ID}(?:\.{PRERELEASE_ID})*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
 MARKER_KEY = "wsb_01"
 # Darwin sys/un.h; not exported by all Python builds.
 SOL_LOCAL, LOCAL_PEERPID = 0, 2
@@ -36,6 +40,11 @@ interrupted = None
 
 class CheckError(Exception):
     pass
+
+
+class ProtocolMismatch(CheckError):
+    def __init__(self, actual):
+        super().__init__(f"unsupported Herdr API protocol: expected {PROTOCOL}, got {actual}; update the plugin")
 
 
 class RpcError(CheckError):
@@ -68,28 +77,46 @@ def identity(info):
     return info.st_dev, info.st_ino
 
 
+def unique_object(pairs):
+    keys = set()
+    for key, _ in pairs:
+        folded = key.lower()
+        if folded in keys:
+            raise ValueError("duplicate key")
+        keys.add(folded)
+    return dict(pairs)
+
+
+def reject_constant(_):
+    raise ValueError("non-JSON constant")
+
+
 def decode_reply(line, request_id, method):
     try:
-        reply = json.loads(line)
-    except (ValueError, UnicodeError):
+        reply = json.loads(line.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_constant)
+    except (ValueError, RecursionError):
         raise CheckError(f"{method}: invalid JSON") from None
     require(isinstance(reply, dict) and reply.get("id") == request_id,
             f"{method}: invalid response ID")
+    require(("result" in reply) != ("error" in reply), f"{method}: ambiguous or missing response")
     if "error" in reply:
         error = reply["error"]
-        code = error.get("code") if isinstance(error, dict) else None
-        code = code if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", code) else "unknown"
+        require(isinstance(error, dict) and isinstance(error.get("code"), str) and error["code"]
+                and isinstance(error.get("message"), str), f"{method}: invalid RPC error")
+        code = error["code"] if error["code"] in {
+            "ui_busy", "invalid_metadata_token", "metadata_token_limit", "workspace_not_found", "pane_not_found",
+        } else "unknown"
         # Server messages may contain paths. Classify the known PTY blocker without echoing them.
-        message = error.get("message", "") if isinstance(error, dict) else ""
-        hint = "; server could not allocate a PTY" if isinstance(message, str) and "openpty" in message else ""
+        message = error["message"]
+        hint = "; server could not allocate a PTY" if "openpty" in message else ""
         raise RpcError(method, code, message, hint)
     require(isinstance(reply.get("result"), dict), f"{method}: missing result")
     return reply["result"]
 
 
 class Session:
-    def __init__(self, binary, root, env, label):
-        self.label = label
+    def __init__(self, binary, root, env, label, version):
+        self.label, self.version = label, version
         self.root = root
         self.binary, self.env = binary, env
         self.name = label.lower() + secrets.token_hex(4)
@@ -134,16 +161,20 @@ class Session:
             check_interrupt()
             try:
                 self.sockets = self.socket_identities()
-                pong = self.rpc("ping")
-                require(pong.get("type") == "pong" and pong.get("version") == VERSION,
-                        f"{self.label}: expected pong from Herdr {VERSION}")
+                self.check_ping()
                 with socket.socket(socket.AF_UNIX) as client:
                     self.connect(client, self.paths[1])
+                snapshot(self)
                 return
             except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
                 self.sockets = None
                 time.sleep(0.05)
         raise CheckError(f"{self.label}: startup timeout")
+
+    def check_ping(self):
+        pong = self.rpc("ping")
+        require(pong.get("type") == "pong" and pong.get("version") == self.version,
+                "ping: server version did not match the probe binary, or invalid pong")
 
     def rpc(self, method, params=None):
         require(self.sockets is not None and self.socket_identities() == self.sockets,
@@ -199,7 +230,21 @@ def result_payload(result, kind, key):
 
 
 def snapshot(session):
-    return result_payload(session.rpc("session.snapshot"), "session_snapshot", "snapshot")
+    return snapshot_payload(session.rpc("session.snapshot"), session.version)
+
+
+def snapshot_payload(result, version):
+    data = result_payload(result, "session_snapshot", "snapshot")
+    protocol = data.get("protocol")
+    require(isinstance(data.get("version"), str) and RELEASE.fullmatch(data["version"])
+            and type(protocol) is int and 0 < protocol <= (1 << 63) - 1
+            and all(isinstance(data.get(key), list) and all(isinstance(row, dict) for row in data[key])
+                    for key in ("workspaces", "panes", "tabs")),
+            "session.snapshot: invalid version, protocol or snapshot lists")
+    require(data["version"] == version, "session.snapshot: server version did not match the probe binary")
+    if protocol != PROTOCOL:
+        raise ProtocolMismatch(protocol)
+    return data
 
 
 def pair(session, label):
@@ -306,14 +351,18 @@ def exercise(a, b):
     require(collision, "mandatory collision check incomplete: IDs did not match")
 
 
-def preflight(binary, env, root):
+def binary_version(binary, env, root):
     version = subprocess.run([str(binary), "--version"], cwd=root, env=env,
                              stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False)
-    actual = version.stdout.strip()
-    known = re.fullmatch(rb"herdr [0-9]+\.[0-9]+\.[0-9]+", actual)
-    require(version.returncode == 0 and actual == f"herdr {VERSION}".encode(),
-            f"expected herdr {VERSION}; found {actual.decode() if known else 'unknown version'}")
-    print(f"PASS version: herdr {VERSION}")
+    name, _, actual = version.stdout.rstrip(b"\r\n").partition(b" ")
+    require(version.returncode == 0 and name == b"herdr" and actual.isascii()
+            and RELEASE.fullmatch(actual.decode("ascii")), "invalid Herdr binary version")
+    return actual.decode("ascii")
+
+
+def preflight(binary, env, root):
+    version = binary_version(binary, env, root)
+    print(f"PASS version: herdr {version}")
     try:
         master, slave = os.openpty()
         try:
@@ -323,6 +372,7 @@ def preflight(binary, env, root):
     except OSError as exc:
         raise CheckError(f"openpty failed (errno={exc.errno}); use a normal Ghostty tab outside Herdr") from None
     print("PASS preflight: PTY opened and both descriptors closed")
+    return version
 
 
 def run(binary, *, config_text=CONFIG, labels=("A", "B"), scenario=exercise):
@@ -353,9 +403,9 @@ def run(binary, *, config_text=CONFIG, labels=("A", "B"), scenario=exercise):
         config = root / "c" / "herdr"
         config.mkdir(mode=0o700)
         (config / "config.toml").write_text(config_text, encoding="ascii")
-        preflight(binary, env, root)
+        version = preflight(binary, env, root)
         for label in labels:
-            sessions.append(Session(binary, root, env, label))
+            sessions.append(Session(binary, root, env, label, version))
             sessions[-1].ready()
         if scenario is exercise:
             print("PASS A/B startup: two direct servers, both socket pairs validated")
@@ -383,7 +433,7 @@ def run(binary, *, config_text=CONFIG, labels=("A", "B"), scenario=exercise):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr 0.9.5")
+    parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr (tested baseline: 0.9.5)")
     args = parser.parse_args()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, interrupt)

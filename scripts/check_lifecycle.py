@@ -107,7 +107,7 @@ def admitted(folder, *, popup=False):
                 bench.require(os.getpgrp() == os.getsid(0) == group and (not popup or group != pid),
                               "unexpected handler process group")
                 session = bench.Session.__new__(bench.Session)
-                session.root, session.label = root, "lifecycle hook"
+                session.root, session.label, session.version = root, "lifecycle hook", grant["version"]
                 session.process = cast(Any, SimpleNamespace(pid=pid, poll=lambda: None))
                 directory = root / "c" / "herdr" / "sessions" / name
                 owned(root, directory, directory=True)
@@ -311,6 +311,7 @@ def check_disable_and_exit(session, path, view, logs):
 class Generations:
     def __init__(self, root):
         self.root = root
+        self.version = ""
         self.session = None
         self.stopped = False
         self.stopping = False
@@ -330,7 +331,7 @@ class Generations:
         self.nonce = secrets.token_hex(16)
         env = {**env, NONCE: self.nonce}
         if self.session is None:
-            self.session = bench.Session(binary, self.root, env, "L")
+            self.session = bench.Session(binary, self.root, env, "L", self.version)
         else:
             session = self.session
             bench.require(self.stopped and session.process.returncode == 0
@@ -344,6 +345,8 @@ class Generations:
             registry(session, self.root / "lifecycle" / "herdr-plugin.toml", True)
             bench.require(not os.path.lexists(self.root / "lifecycle" / "admission.json"), "stale startup admission")
             session.env = env
+            bench.require(bench.binary_version(session.binary, env, self.root) == self.version,
+                          "Herdr binary version changed before restart")
             session.launch()
         self.stopped = False
         session = self.session
@@ -380,7 +383,8 @@ class Generations:
         staging = folder / "admission.tmp"
         with staging.open("x", encoding="ascii") as handle:
             json.dump({"nonce": self.nonce, "session": session.name, "pid": session.process.pid,
-                       "sockets": session.sockets, "startup": mode, "before": fingerprint(view)}, handle)
+                       "sockets": session.sockets, "version": session.version, "startup": mode,
+                       "before": fingerprint(view)}, handle)
         owned(self.root, staging)
         staging.replace(path)
 
@@ -472,7 +476,7 @@ def run(binary, *, scenario=experiment, config_text=CONFIG, verify_cleanup=None)
         config = root / "c" / "herdr"
         config.mkdir(mode=0o700)
         (config / "config.toml").write_text(config_text, encoding="ascii")
-        bench.preflight(binary, env, root)
+        generations.version = bench.preflight(binary, env, root)
         scenario(generations, binary, python, env)
     finally:
         primary = sys.exc_info()[1]
@@ -490,7 +494,7 @@ def run(binary, *, scenario=experiment, config_text=CONFIG, verify_cleanup=None)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr 0.9.5")
+    parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr (tested baseline: 0.9.5)")
     args = parser.parse_args()
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, bench.interrupt)

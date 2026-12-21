@@ -11,12 +11,12 @@ import (
 // Clear removes visible projections in an already confirmed local session.
 // Actions supply their expected parent; CLI discovers its peer separately.
 func Clear(ctx context.Context, socket string, peer int, all bool) error {
-	return manual(ctx, socket, peer, false, func(s snapshot) ([]patch, bool) { return clearPlan(s, all) })
+	return manual(ctx, socket, peer, false, !all, func(s snapshot) ([]patch, bool) { return clearPlan(s, all) })
 }
 
 // ClearCLI uses only the explicitly selected socket, without plugin registration.
 func ClearCLI(ctx context.Context, socket string, all bool) error {
-	return manual(ctx, socket, 0, true, func(s snapshot) ([]patch, bool) { return clearPlan(s, all) })
+	return manual(ctx, socket, 0, true, false, func(s snapshot) ([]patch, bool) { return clearPlan(s, all) })
 }
 
 func clearPlan(s snapshot, all bool) ([]patch, bool) {

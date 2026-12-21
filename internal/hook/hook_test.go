@@ -50,6 +50,9 @@ func tree(w obj, key string, linked bool) obj {
 	return w
 }
 
+type dropReply struct{}
+type rawReply func(string) string
+
 type testAPI struct {
 	mu            sync.Mutex
 	ws, ps        []obj
@@ -152,7 +155,11 @@ func (a *testAPI) serve(t *testing.T) map[string]string {
 					a.mutations = append(a.mutations, r.Method)
 				}
 				value, send := a.result(r.Method, r.Params)
-				if !send {
+				if _, drop := value.(dropReply); !send || drop {
+					return
+				}
+				if raw, ok := value.(rawReply); ok {
+					fmt.Fprintln(c, raw(r.ID))
 					return
 				}
 				if s, ok := value.(string); ok {

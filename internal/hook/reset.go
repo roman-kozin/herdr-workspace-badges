@@ -57,7 +57,7 @@ func ResetCLI(ctx context.Context, socket string, confirm func(roots, pins int) 
 		return false, err
 	}
 	changed := false
-	err = e.withLockedSnapshot(writer, func(s snapshot) error {
+	err = e.withLockedSnapshot(writer, false, func(s snapshot) error {
 		if !equal(expected, s) {
 			return fmt.Errorf("Reset snapshot changed after preflight; run reset again: %w", errStale)
 		}
