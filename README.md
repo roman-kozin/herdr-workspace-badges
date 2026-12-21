@@ -21,7 +21,9 @@ All writers of this prototype now share one persistent empty `0600` lock in the 
 
 **Doctor prototype (4.4).** Run `herdr-workspace-badges doctor` without flags, with the intended local `HERDR_SOCKET_PATH` selected as above. It checks the invocation's config file and one live API snapshot independently. It does not check the effective live sidebar or perform full native TOML validation. `OK` applies only to the named checks; exit 0 requires both sections to pass, while findings or unavailable input exit 1. `WARN` means a finding and `UNCHECKED` means incomplete coverage. Nothing is repaired or written by Doctor. The `doctor` Plugin Action runs the same checks; read its captured `stdout` after completion via `herdr plugin log list --plugin <plugin-id>` in the same Herdr session. There is no Doctor popup. The Action is registered only in the temporary manual test manifest at this stage.
 
-### Reset (stage 4.5; live verification pending)
+### Reset (stage 4.5; functionally accepted)
+
+The user accepted functional stage 4.5 following the [manual Ghostty run on Herdr 0.9.5](docs/TEST_PLAN.md#reset-45-план-проверок). A dedicated tester separately passed [one automated PTY run](docs/TEST_PLAN.md#отдельный-живой-прогон-pty) on Herdr 0.9.5.
 
 Use **Reset** only when you intentionally want to redistribute the badges and remove **all pins in the selected session**. Slots may change. Use **Refresh** to repair missing badges, including after a burst failure: it preserves valid assignments and pins. **Clear** hides badges but keeps assignment state and pins; `clear --all` also deletes assignment state. The separately planned `resetup` restores badge rendering only, without changing assignments or pins.
 

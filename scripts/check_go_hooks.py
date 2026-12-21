@@ -779,22 +779,32 @@ def cleanup(root, initial, s):
     bench.require(not os.path.lexists(root), "cleanup-removal")
 
 
-def run(herdr, go, scenario="smoke"):
+def run(herdr, go, scenario="smoke", *, pty=False):
+    deadline = time.monotonic() + 420
     stage = "preflight"
     root = None
     initial = None
     session = secondary = None
     failed = False
     try:
-        bench.require(platform.system() == "Darwin" and platform.machine() == "arm64"
-                      and os.isatty(0) and os.isatty(1) and os.environ.get("TERM_PROGRAM") == "ghostty"
-                      and not any(k.startswith("HERDR_") for k in os.environ), "outside-ghostty-required")
+        require(not pty or scenario == "reset", "pty-reset-only")
+        if pty:
+            host = os.uname()
+            require((host.sysname, host.machine) == ("Darwin", "arm64"), "pty-darwin-arm64-required")
+        else:
+            bench.require(platform.system() == "Darwin" and platform.machine() == "arm64"
+                          and os.isatty(0) and os.isatty(1) and os.environ.get("TERM_PROGRAM") == "ghostty"
+                          and not any(k.startswith("HERDR_") for k in os.environ), "outside-ghostty-required")
+        if scenario == "reset" and not pty:
+            require(os.isatty(2), "reset-stderr-tty")
         herdr, go = executable(herdr), executable(go)
         root = Path(tempfile.mkdtemp(prefix="wg-", dir="/private/tmp"))
         bench.require(root.resolve(strict=True) == root and stat.S_IMODE(root.stat().st_mode) == 0o700, "private-root")
         initial = bench.identity(root.lstat())
         env = {"PATH": "/usr/bin:/bin", "LANG": "C", "TERM": "xterm-256color", "SHELL": "/bin/sh",
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ALLOW_PROTOCOL": ""}
+        if pty:
+            env["LC_ALL"] = "C"
         if scenario == "linked":
             env.update(GIT_CEILING_DIRECTORIES=str(root), GIT_TERMINAL_PROMPT="0")
         for key, name in (("HOME", "h"), ("XDG_CONFIG_HOME", "c"), ("XDG_STATE_HOME", "s"),
@@ -808,6 +818,8 @@ def run(herdr, go, scenario="smoke"):
         go_env = dict(env, GOENV="off", GOWORK="off", GOTOOLCHAIN="local", GOPROXY="off", GOSUMDB="off",
                       GOTELEMETRY="off", GOVCS="*:off", GOFLAGS="-mod=vendor", CGO_ENABLED="0", GOCACHE=str(root / "gc"),
                       GOPATH=str(root / "gp"))
+        if scenario == "reset":
+            go_env["GOMODCACHE"] = str(root / "gm")
         project = Path(__file__).resolve().parents[1]
         subprocess.run([str(go), "build", "-o", str(binary), "./cmd/herdr-workspace-badges"], cwd=project,
                        env=go_env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=True)
@@ -834,6 +846,13 @@ def run(herdr, go, scenario="smoke"):
             secondary.ready()
             stage = "clear-cycle"
             check_clear_cycle.exercise(session, secondary, binary)
+        elif scenario == "reset":
+            import check_reset
+
+            secondary = bench.Session(herdr, root, env, "B")
+            secondary.ready()
+            stage = "reset"
+            check_reset.exercise(session, secondary, binary, deadline, pty=pty)
         else:
             fixture = None
             if scenario in ("refresh", "clear", "clear-cli", "doctor"):
@@ -856,12 +875,16 @@ def run(herdr, go, scenario="smoke"):
             try:
                 require(initial is not None and root.resolve(strict=True) == root
                         and bench.identity(root.lstat()) == initial, "cleanup-unverified")
-                if scenario == "clear-cycle":
+                pair = scenario in ("clear-cycle", "reset")
+                if pair:
                     stop_pair(*(s for s in (session, secondary) if s is not None))
-                cleanup(root, initial, None if scenario == "clear-cycle" else session)
+                if scenario == "reset":
+                    require(not getattr(session, "retain_profile", False), "cleanup-unconfirmed")
+                cleanup(root, initial, None if pair else session)
                 print("PASS cleanup", flush=True)
             except (bench.CheckError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
-                print(f"FAIL cleanup:{reason(exc)}; inspect private profile at {root}", flush=True)
+                detail = "private profile retained if present" if scenario == "reset" else f"inspect private profile at {root}"
+                print(f"FAIL cleanup:{reason(exc)}; {detail}", flush=True)
                 failed = True
     if not failed:
         failed = bench.interrupted is not None
@@ -894,11 +917,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr 0.9.5")
     parser.add_argument("go", type=Path, help="absolute path to local Go compiler")
-    parser.add_argument("--scenario", choices=("smoke", "startup", "linked", "burst", "refresh", "clear", "clear-cli", "clear-cycle", "doctor"), default="smoke")
+    parser.add_argument("--scenario", choices=("smoke", "startup", "linked", "burst", "refresh", "clear", "clear-cli", "clear-cycle", "doctor", "reset"), default="smoke")
+    parser.add_argument("--pty", action="store_true", help="private automated TTY for --scenario reset only")
     args = parser.parse_args()
+    if args.pty and args.scenario != "reset":
+        parser.error("--pty requires --scenario reset")
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, bench.interrupt)
-    return run(args.herdr, args.go, args.scenario)
+    return run(args.herdr, args.go, args.scenario, pty=args.pty)
 
 
 if __name__ == "__main__":

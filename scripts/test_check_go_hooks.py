@@ -2,21 +2,256 @@
 
 import contextlib
 import copy
+import errno
 import io
 import json
+import os
+import signal
 import socket
+import sys
 import tempfile
 import tomllib  # pyright: ignore[reportMissingImports]
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import check_clear_cycle as cycle
 import check_go_hooks as go
+import check_reset as reset
 
 BINARY = Path('/private/probe/badges')
+
+
+def setUpModule():
+    # Any path not explicitly supplying a fake PTY must fail before touching the OS.
+    guard = patch.object(os, 'openpty', side_effect=AssertionError('unexpected offline openpty'))
+    unittest.addModuleCleanup(guard.stop)
+    guard.start()
+
+
+class ResetTests(unittest.TestCase):
+    def test_pty_prompt_and_cleanup(self):
+        target = Path('/private/probe/a.sock')
+        prompt = reset.prompt_bytes(target, 1)
+        for fault in ('ok', 'target', 'extra', 'queued-extra', 'stdout', 'limit', 'timeout', 'eof', 'spawn', 'sigint'):
+            with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                s = SimpleNamespace(root=target.parent, paths=[target], env={'LANG': 'C'})
+                selector = stack.enter_context(patch.object(reset.selectors, 'DefaultSelector')).return_value
+                streams = selector.__enter__.return_value
+                child = Mock()
+                child.stdout.fileno.return_value = 10
+                child.stderr.fileno.return_value = 11
+                child.poll.return_value = None
+                child.wait.return_value = 0
+                events = [(11, prompt[:17]), (11, prompt[17:]), (11, b'done\n'), (11, b''), (10, b'')]
+                if fault == 'queued-extra':
+                    events[2] = (11, b'x')
+                elif fault not in ('ok', 'spawn'):
+                    events[1] = (10 if fault == 'stdout' else 11, {
+                        'target': b'/wrong', 'extra': prompt[17:] + b'x', 'stdout': b'x',
+                        'limit': b'x' * 4096, 'timeout': b'', 'eof': b'', 'sigint': prompt[17:],
+                    }[fault])
+                pending = iter(events)
+                active = {10, 11}
+                streams.get_map.side_effect = lambda active=active: active
+                streams.unregister.side_effect = active.remove
+                clock = [0]
+                reader = stack.enter_context(patch.object(reset.os, 'read'))
+
+                def select(wait, fault=fault, pending=pending, clock=clock, reader=reader):
+                    if wait == 0 and fault != 'queued-extra':
+                        return []
+                    if fault == 'timeout':
+                        clock[0] = 11
+                        return []
+                    if fault == 'sigint':
+                        go.bench.interrupt(signal.SIGINT, None)
+                    fd, chunk = next(pending)
+                    reader.return_value = chunk
+                    return [(SimpleNamespace(fd=fd), None)]
+
+                streams.select.side_effect = select
+                stack.enter_context(patch.object(go.bench, 'interrupted', None))
+                stack.enter_context(patch.object(reset.time, 'monotonic', side_effect=lambda clock=clock: clock[0]))
+                master, slave = os.pipe()
+                stack.enter_context(patch.object(reset.os, 'openpty', return_value=(master, slave)))
+                isatty = stack.enter_context(patch.object(reset.os, 'isatty', return_value=True))
+                writer = stack.enter_context(patch.object(reset.os, 'write', return_value=6))
+                spawn = stack.enter_context(patch.object(reset.subprocess, 'Popen', return_value=child,
+                                                         side_effect=OSError if fault == 'spawn' else None))
+                if fault == 'ok':
+                    self.assertEqual(reset.invoke(s, BINARY, 420, prompt=prompt, reply=b'RESET\n'),
+                                     (0, b'', prompt + b'done\n'))
+                    writer.assert_called_once_with(master, b'RESET\n')
+                else:
+                    with self.assertRaises((go.bench.CheckError, OSError)):
+                        reset.invoke(s, BINARY, 420, prompt=prompt, reply=b'RESET\n')
+                    writer.assert_not_called()
+                if fault != 'spawn':
+                    child.terminate.assert_called_once()
+                    child.stdout.close.assert_called_once()
+                    child.stderr.close.assert_called_once()
+                isatty.assert_called_once_with(slave)
+                self.assertEqual(spawn.call_args.kwargs['stdin'], slave)
+                for fd in (master, slave):
+                    with self.assertRaises(OSError):
+                        os.fstat(fd)
+
+    def test_pty_rejects_other_scenarios_before_run(self):
+        for args in ([], ['--scenario', 'doctor']):
+            with (patch.object(sys, 'argv', ['runner', str(BINARY), str(BINARY), '--pty', *args]),
+                  patch.object(go, 'run') as run, contextlib.redirect_stderr(io.StringIO()),
+                  self.assertRaises(SystemExit) as error):
+                go.main()
+            self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+
+    def test_driver(self):
+        for fault in ('ok', 'code', 'stdout', 'stderr', 'b-drift', 'toml-drift', 'interrupt'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                config = root / 'c/herdr/config.toml'
+                config.parent.mkdir(parents=True)
+                config.write_bytes(b'baseline')
+                sessions = []
+                for pid in (1, 2):
+                    folder = root / str(pid)
+                    folder.mkdir(mode=0o700)
+                    sockets = [(pid, 1), (pid, 2)]
+                    sessions.append(SimpleNamespace(root=root, process=SimpleNamespace(pid=pid),
+                                                    paths=[folder / 'api', folder / 'client'], sockets=sockets,
+                                                    socket_identities=lambda sockets=sockets: sockets,
+                                                    rpc=lambda method: {'type': 'plugin_list', 'plugins': []}))
+                a, b = sessions
+                spaces = {'w2': (7, 'survive'), 'w10': (None, 'survive')}
+                panes = {'p2': ('w2', 'term2', 'tab2', 'survive'), 'p10': ('w10', 'term10', 'tab10', 'survive')}
+                bs, bp = {'w2': (7, 'survive')}, {'p2': panes['p2']}
+                views = {1: {}, 2: {}}
+                fixtures = iter(((spaces, panes, 'w2'), (bs, bp, 'w2')))
+
+                def fixture(session, count, fixtures=fixtures, views=views):
+                    ws, ps, pinned = next(fixtures)
+                    self.assertEqual(len(ws), count)
+                    views[session.process.pid] = reset.expected(ws, ps, pinned)
+                    return ws, ps, pinned
+
+                calls = []
+
+                def invoke(session, binary, deadline, a=a, calls=calls, fault=fault, views=views,
+                           panes=panes, config=config):
+                    self.assertIs(session, a)
+                    self.assertEqual(binary, BINARY)
+                    self.assertGreater(deadline, reset.time.monotonic())
+                    i = len(calls)
+                    calls.append(i)
+                    if fault == 'interrupt':
+                        raise go.bench.CheckError('interrupted')
+                    if i == 1:
+                        views[1] = reset.expected({'w2': (2, 'survive'), 'w10': (1, 'survive')}, panes)
+                    if fault == 'b-drift':
+                        views[2] = {}
+                    if fault == 'toml-drift':
+                        config.write_bytes(b'changed')
+                    result = ('badges: Reset cancelled; no metadata written', 'Reset complete.',
+                              'Reset complete: no changes needed.')[i]
+                    stderr = (f'Reset target: {json.dumps(str(a.paths[0]))}\n'
+                              f'Workspace roots: 2; pinned: {int(i < 2)}\n'
+                              'All pins in this session will be removed. Type RESET to continue:\n'
+                              f'{result}\n').encode()
+                    return (2 if fault == 'code' else int(i == 0), b'x' if fault == 'stdout' else b'',
+                            b'x' if fault == 'stderr' else stderr)
+
+                with (patch.object(reset, 'fixture', side_effect=fixture),
+                      patch.object(go.bench, 'snapshot', side_effect=lambda s, views=views: views[s.process.pid]),
+                      patch.object(go, 'refresh_view', side_effect=lambda v: v),
+                      patch.object(reset, 'invoke', side_effect=invoke), contextlib.redirect_stdout(io.StringIO())):
+                    if fault == 'ok':
+                        reset.exercise(a, b, BINARY, reset.time.monotonic() + 10)
+                        self.assertEqual(calls, [0, 1, 2])
+                    else:
+                        with self.assertRaises(go.bench.CheckError):
+                            reset.exercise(a, b, BINARY, reset.time.monotonic() + 10)
+                        self.assertEqual(calls, [0])
+
+    def test_interrupt_and_cleanup_uncertainty(self):
+        for uncertain, pty in ((False, False), (True, False), (False, True)):
+            with self.subTest(uncertain=uncertain, pty=pty), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                a = SimpleNamespace(ready=lambda: None, process=SimpleNamespace(pid=42), retain_profile=uncertain)
+                b = SimpleNamespace(ready=lambda: None)
+                out = io.StringIO()
+                with (contextlib.ExitStack() as stack, contextlib.redirect_stdout(out)):
+                    replacements = (
+                        (go.platform, 'system', 'Darwin'), (go.platform, 'machine', 'arm64'),
+                        (go.os, 'isatty', True), (go.os, 'getpgid', 42), (go.os, 'getsid', 42),
+                        (go.os, 'getpgrp', 41), (go.tempfile, 'mkdtemp', str(root)),
+                        (go.os, 'uname', SimpleNamespace(sysname='Darwin', machine='arm64')),
+                    )
+                    for owner, attr, result in replacements:
+                        stack.enter_context(patch.object(owner, attr, return_value=result))
+                    preflight = stack.enter_context(patch.object(go.bench, 'preflight'))
+                    stack.enter_context(patch.object(go, 'executable', side_effect=lambda path: path))
+                    inherited = {'HERDR_SOCKET_PATH': '/live', 'HOME': '/live', 'LC_ALL': 'hostile'} if pty else {}
+                    stack.enter_context(patch.dict(go.os.environ, {'TERM_PROGRAM': 'ghostty', **inherited}, clear=True))
+                    child = stack.enter_context(patch.object(go.subprocess, 'run', return_value=SimpleNamespace(
+                        stdout=b'herdr 0.9.5\n', returncode=0)))
+                    sessions = stack.enter_context(patch.object(go.bench, 'Session', side_effect=[a, b]))
+                    stack.enter_context(patch.object(reset, 'exercise', side_effect=go.bench.CheckError('interrupt')))
+                    stop = stack.enter_context(patch.object(go, 'stop_pair'))
+                    cleanup = stack.enter_context(patch.object(go, 'cleanup'))
+                    self.assertEqual(go.run(BINARY, BINARY, 'reset', pty=pty), 1)
+                    preflight.assert_called_once()
+                    if pty:
+                        self.assertEqual(len(child.call_args_list), 1)
+                        self.assertEqual(len(sessions.call_args_list), 2)
+                        for env in [child.call_args.kwargs['env'], preflight.call_args.args[1],
+                                    *(c.args[2] for c in sessions.call_args_list)]:
+                            self.assertFalse(set(env) & {'HERDR_SOCKET_PATH', 'TERM_PROGRAM'})
+                            self.assertEqual((env['LC_ALL'], env['TERM']), ('C', 'xterm-256color'))
+                            self.assertEqual(env['HOME'], str(root / 'h'))
+                            self.assertEqual((root / 'h').stat().st_mode & 0o777, 0o700)
+                stop.assert_called_once_with(a, b)
+                if uncertain:
+                    cleanup.assert_not_called()
+                    self.assertIn('FAIL cleanup:cleanup-unconfirmed', out.getvalue())
+                else:
+                    cleanup.assert_called_once()
+                    self.assertIn('PASS cleanup', out.getvalue())
+
+    def test_pty_eperm_preflight_refuses_before_server_or_input(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            root = Path(tmp).resolve() / 'profile'
+            root.mkdir(mode=0o700)
+            stack.enter_context(patch.object(go.tempfile, 'mkdtemp', return_value=str(root)))
+            stack.enter_context(patch.object(go.os, 'uname', return_value=SimpleNamespace(
+                sysname='Darwin', machine='arm64')))
+            stack.enter_context(patch.object(go, 'executable', side_effect=lambda path: path))
+            stack.enter_context(patch.dict(os.environ, {'HERDR_SOCKET_PATH': '/live'}, clear=True))
+            child = stack.enter_context(patch.object(go.subprocess, 'run', return_value=SimpleNamespace(
+                stdout=b'herdr 0.9.5\n', returncode=0)))
+            spawn = stack.enter_context(patch.object(go.subprocess, 'Popen'))
+            pty = stack.enter_context(patch.object(os, 'openpty', side_effect=PermissionError(errno.EPERM, 'fake')))
+            write = stack.enter_context(patch.object(os, 'write'))
+            session = stack.enter_context(patch.object(go.bench, 'Session'))
+            self.assertEqual(go.run(BINARY, BINARY, 'reset', pty=True), 1)
+            self.assertEqual([call.args[0][1] for call in child.call_args_list], ['build', '--version'])
+            self.assertNotIn('HERDR_SOCKET_PATH', child.call_args.kwargs['env'])
+            pty.assert_called_once_with()
+            spawn.assert_not_called()
+            write.assert_not_called()
+            session.assert_not_called()
+            self.assertIn('FAIL server-preflight:', out.getvalue())
+            self.assertIn('PASS cleanup', out.getvalue())
+            self.assertFalse(root.exists())
+
+    def test_wrong_environment_does_not_create_temp(self):
+        with (patch.object(go.os, 'isatty', return_value=False),
+              patch.object(go.tempfile, 'mkdtemp') as temp, contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(go.run(BINARY, BINARY, 'reset'), 1)
+        temp.assert_not_called()
 
 
 class CycleTests(unittest.TestCase):
