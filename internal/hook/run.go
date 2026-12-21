@@ -114,26 +114,37 @@ func manual(ctx context.Context, socket string, peer int, discover bool, planner
 		}
 		conn.Close()
 	}
-	held, err := lock(ctx, filepath.Dir(socket), socket)
+	return e.withLockedSnapshot(ctx, func(s snapshot) error {
+		return e.applyPlan(ctx, nil, s, planner, false)
+	})
+}
+
+func (e *endpoint) withLockedSnapshot(ctx context.Context, apply func(snapshot) error) error {
+	held, err := lock(ctx, filepath.Dir(e.path), e.path)
 	if err != nil {
 		return err
 	}
 	defer held.Close()
 	e.guard = held.valid
+	defer func() { e.guard = nil }()
 	s, err := e.snapshot(ctx)
 	if err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}
-	return e.applyPlan(ctx, nil, s, planner)
+	return apply(s)
 }
 
 func (e *endpoint) reconcile(ctx context.Context, event *event, s snapshot) error {
-	return e.applyPlan(ctx, event, s, func(s snapshot) ([]patch, bool) { return plan(s, event) })
+	return e.applyPlan(ctx, event, s, func(s snapshot) ([]patch, bool) { return plan(s, event) }, false)
 }
 
-func (e *endpoint) applyPlan(ctx context.Context, event *event, s snapshot, planner func(snapshot) ([]patch, bool)) error {
+func (e *endpoint) applyPlan(ctx context.Context, event *event, s snapshot, planner func(snapshot) ([]patch, bool), reset bool) error {
 	writes, replans := 0, 0
+	attempted := false
 	finish := func(err error) error {
+		if reset && attempted {
+			return fmt.Errorf("Reset incomplete after a write was attempted; outcome may be partial or unknown: %w", err)
+		}
 		if writes == 0 {
 			return err
 		}
@@ -154,6 +165,7 @@ func (e *endpoint) applyPlan(ctx context.Context, event *event, s snapshot, plan
 				return finish(errStale)
 			}
 			var reply struct{ Type string }
+			attempted = true
 			err = e.rpc(ctx, p.kind+".report_metadata", map[string]any{p.kind + "_id": p.id, "source": "herdr-workspace-badges", "tokens": p.changes}, &reply)
 			if err == nil && reply.Type != "ok" {
 				err = errWire

@@ -37,7 +37,12 @@ func workspaceRoots(s snapshot) (roots map[string]string, primary map[string][]s
 
 // A nil event selects manual Refresh: no event-derived ownership or transitions.
 func plan(s snapshot, e *event) ([]patch, bool) {
+	return planAssignments(s, e, badges.Change{Action: badges.Reconcile})
+}
+
+func planAssignments(s snapshot, e *event, change badges.Change) ([]patch, bool) {
 	refresh := e == nil
+	reset := change.Action == badges.Reset
 	roots, primary := workspaceRoots(s)
 	assignments := make(map[string]badges.Assignment)
 	input := badges.Snapshot{Session: "validated local endpoint", Complete: true, Workspaces: make(map[string]badges.Workspace)}
@@ -146,7 +151,7 @@ func plan(s snapshot, e *event) ([]patch, bool) {
 	result := make(map[string]badges.Assignment)
 	if !blocked {
 		var err error
-		result, err = badges.Apply(input, input, badges.Change{Action: badges.Reconcile})
+		result, err = badges.Apply(input, input, change)
 		if err != nil {
 			return nil, true
 		}
@@ -220,6 +225,10 @@ func plan(s snapshot, e *event) ([]patch, bool) {
 		}
 		matched := k == "" || want[k] == v && len(want) != 0 && v != ""
 		matches := func(a badges.Assignment) bool { mk, mv := marker(a); return a.Slot > 0 && mk == k && mv == v }
+		if reset {
+			// A desired marker is not evidence that an existing marker is ours.
+			matched = k == "" || matches(assignments[root])
+		}
 		if !matched && !blocked && root != p.Workspace {
 			matched = matches(assignments[p.Workspace])
 		}

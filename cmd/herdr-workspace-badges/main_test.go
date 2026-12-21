@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestDispatch(t *testing.T) {
+	const usage = "expected a Herdr hook, Refresh/Clear action, doctor, clear [--all], or reset"
 	for _, tc := range []struct {
 		name string
 		argv []string
@@ -18,10 +21,13 @@ func TestDispatch(t *testing.T) {
 		want string
 	}{
 		{"hook", []string{"badges"}, nil, "invalid hook context"},
-		{"unknown", []string{"badges", "private"}, nil, "expected a Herdr hook, Refresh/Clear action, doctor, or clear [--all]"},
-		{"extra", []string{"badges", "refresh", "private"}, nil, "expected a Herdr hook, Refresh/Clear action, doctor, or clear [--all]"},
-		{"extra clear", []string{"badges", "clear", "--all", "private"}, nil, "expected a Herdr hook, Refresh/Clear action, doctor, or clear [--all]"},
-		{"extra doctor", []string{"badges", "doctor", "--all"}, nil, "expected a Herdr hook, Refresh/Clear action, doctor, or clear [--all]"},
+		{"unknown", []string{"badges", "private"}, nil, usage},
+		{"extra", []string{"badges", "refresh", "private"}, nil, usage},
+		{"extra clear", []string{"badges", "clear", "--all", "private"}, nil, usage},
+		{"extra doctor", []string{"badges", "doctor", "--all"}, nil, usage},
+		{"reset yes", []string{"badges", "reset", "--yes"}, nil, usage},
+		{"reset help", []string{"badges", "reset", "--help"}, nil, usage},
+		{"reset plugin", []string{"badges", "reset"}, map[string]string{"HERDR_PLUGIN_STATE_DIR": "private"}, "Reset is a manual command, not a plugin invocation"},
 		{"doctor wrong action", []string{"badges", "doctor"}, map[string]string{"HERDR_PLUGIN_ACTION_ID": "clear"}, "invalid Doctor action context"},
 		{"doctor event context", []string{"badges", "doctor"}, map[string]string{"HERDR_PLUGIN_EVENT_JSON": "private"}, "invalid Doctor action context"},
 		{"manual all no socket", []string{"badges", "clear", "--all"}, nil, "unsafe, changed or disconnected API endpoint"},
@@ -37,7 +43,7 @@ func TestDispatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := run(tc.argv, func(k string) string {
-				if tc.name == "unknown" || tc.name == "extra" || tc.name == "extra clear" || tc.name == "extra doctor" {
+				if tc.want == usage {
 					t.Fatal("unexpected environment read")
 				}
 				return tc.env[k]
@@ -46,6 +52,43 @@ func TestDispatch(t *testing.T) {
 				t.Fatalf("got %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestResetInput(t *testing.T) {
+	for _, input := range []string{"RESET\n", "RESET\r\n", "RESET", "", "reset\n", " RESET\n", "RESET \n", "no\n", strings.Repeat("X", 64) + "\n"} {
+		want := input == "RESET\n" || input == "RESET\r\n"
+		if err := resetConfirmation(strings.NewReader(input)); (err == nil) != want {
+			t.Errorf("input %q: %v", input, err)
+		}
+	}
+	for _, tty := range []bool{false, true} {
+		var out strings.Builder
+		err := runReset(strings.NewReader("RESET\n"), &out, func() bool { return tty }, "not-an-absolute-socket")
+		want := "Reset requires a terminal"
+		if tty {
+			want = "unsafe, changed or disconnected API endpoint"
+		}
+		if err == nil || !strings.HasPrefix(err.Error(), want) || out.Len() != 0 {
+			t.Fatalf("tty=%t: err=%v output=%q", tty, err, out.String())
+		}
+	}
+}
+
+func TestResetPipeExec(t *testing.T) {
+	if os.Getenv("WSB_RESET_PIPE_CHILD") == "1" {
+		os.Args = []string{"herdr-workspace-badges", "reset"}
+		main()
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestResetPipeExec$")
+	cmd.Env = []string{"WSB_RESET_PIPE_CHILD=1", "HERDR_SOCKET_PATH=invalid"}
+	cmd.Stdin = strings.NewReader("RESET\n")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || stdout.Len() != 0 || stderr.String() != "badges: Reset requires a terminal on stdin; no metadata written\n" {
+		t.Fatalf("err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
 	}
 }
 
