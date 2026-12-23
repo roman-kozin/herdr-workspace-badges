@@ -1,335 +1,342 @@
 package setup
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
-	"strconv"
+	"math/rand"
 	"strings"
-
-	"github.com/pelletier/go-toml/v2"
 	"testing"
-
-	"github.com/roman-kozin/herdr-workspace-badges/internal/doctor"
 )
 
-const standard = `
+func markerRow(trailing ...string) string {
+	tokens := []string{`"state_icon"`}
+	for i, color := range colors {
+		tokens = append(tokens, fmt.Sprintf(`{ token = "$wsb_%02d", fg = "%s" }`, i+1, color))
+	}
+	for _, name := range trailing {
+		tokens = append(tokens, fmt.Sprintf("%q", name))
+	}
+	return "[" + strings.Join(tokens, ", ") + "]"
+}
+
+// goldenUnmarked mirrors the pinned Herdr v0.9.5 defaults: spaces rows
+// [state_icon, workspace] / [branch, git_status]; agents rows [state_icon,
+// machine, workspace, tab] / [agent] (src/config/sidebar.rs Default impls,
+// src/main.rs:355,366 at commit 2ecf19a9).
+const goldenUnmarked = `
 [ui.sidebar.spaces]
-rows = [["state_icon", {"token" = "$wsb_01", "fg" = "#4D9FFF"}, {"token" = "$wsb_02", "fg" = "#43D17A"}, {"token" = "$wsb_03", "fg" = "#FF8C32"}, {"token" = "$wsb_04", "fg" = "#AE7AFF"}, {"token" = "$wsb_05", "fg" = "#FFD43B"}, {"token" = "$wsb_06", "fg" = "#FF62C0"}, {"token" = "$wsb_07", "fg" = "#20D9E5"}, {"token" = "$wsb_08", "fg" = "#FF5252"}, "workspace"], ["branch", "git_status"]]
+rows = [["state_icon", "workspace"], ["branch", "git_status"]]
 
 [ui.sidebar.agents]
-rows = [["state_icon", {"token" = "$wsb_01", "fg" = "#4D9FFF"}, {"token" = "$wsb_02", "fg" = "#43D17A"}, {"token" = "$wsb_03", "fg" = "#FF8C32"}, {"token" = "$wsb_04", "fg" = "#AE7AFF"}, {"token" = "$wsb_05", "fg" = "#FFD43B"}, {"token" = "$wsb_06", "fg" = "#FF62C0"}, {"token" = "$wsb_07", "fg" = "#20D9E5"}, {"token" = "$wsb_08", "fg" = "#FF5252"}, "machine", "workspace", "tab"], ["agent"]]
+rows = [["state_icon", "machine", "workspace", "tab"], ["agent"]]
 `
 
-func TestPlanStandardIsIdempotent(t *testing.T) {
-	plans, err := Plan([]byte(standard))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(plans) != 2 {
-		t.Fatalf("plans=%d", len(plans))
-	}
-	for _, plan := range plans {
-		if plan.Changed() {
-			t.Errorf("%s: already-standard layout reports an edit", plan.Path)
-		}
-	}
-	// Replanning a produced candidate must not create new work.
-	again, err := Plan([]byte(standard))
-	if err != nil || len(again) != len(plans) {
-		t.Fatalf("replan: %v", err)
-	}
-	for i := range again {
-		if again[i].Changed() != plans[i].Changed() {
-			t.Errorf("%s: replan differs", again[i].Path)
-		}
-	}
-}
+var standard = fmt.Sprintf(`
+[ui.sidebar.spaces]
+rows = [%s, ["branch", "git_status"]]
 
-func TestPlanCustomLayoutReplacesWithExactTokens(t *testing.T) {
-	data := `[ui.sidebar.spaces]
-rows = [["git_status"]]
 [ui.sidebar.agents]
-rows = [["state_icon"]]
+rows = [%s, ["agent"]]
+`, markerRow("workspace"), markerRow("machine", "workspace", "tab"))
+
+func TestPreviewStandardIsStableInBothModes(t *testing.T) {
+	for _, mode := range []Mode{ModeSetup, ModeResetup} {
+		candidate, lines, err := Preview([]byte(standard), mode)
+		if err != nil {
+			t.Fatalf("mode=%d: %v", mode, err)
+		}
+		if string(candidate) != standard {
+			t.Errorf("mode=%d: standard config rewritten:\n%s", mode, candidate)
+		}
+		for _, line := range lines {
+			if !strings.Contains(line, "KEEP") {
+				t.Errorf("mode=%d: expected KEEP, got %q", mode, line)
+			}
+		}
+	}
+}
+
+func TestSetupInsertsOnlyIntoProvenGoldenLayout(t *testing.T) {
+	candidate, lines, err := Preview([]byte(goldenUnmarked), ModeSetup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(candidate)
+	if strings.Count(out, `$wsb_01`) != 2 || strings.Count(out, `$wsb_08`) != 2 {
+		t.Fatalf("markers not inserted into both sections:\n%s", out)
+	}
+	if !strings.Contains(out, `"state_icon", { token = "$wsb_01"`) {
+		t.Errorf("markers not placed after state_icon:\n%s", out)
+	}
+	for _, keep := range []string{`"branch", "git_status"`, `"machine", "workspace", "tab"`, `["agent"]`} {
+		if !strings.Contains(out, keep) {
+			t.Errorf("lost %q:\n%s", keep, out)
+		}
+	}
+	for _, line := range lines {
+		if !strings.Contains(line, "INSERT") {
+			t.Errorf("expected INSERT lines, got %q", line)
+		}
+	}
+	// Idempotence: Setup on the result keeps everything; Resetup too.
+	again, _, err := Preview(candidate, ModeSetup)
+	if err != nil || string(again) != out {
+		t.Fatalf("setup not idempotent: %v", err)
+	}
+	third, _, err := Preview(candidate, ModeResetup)
+	if err != nil || string(third) != out {
+		t.Fatalf("resetup unstable after setup: %v", err)
+	}
+}
+
+func TestSetupKeepsExistingCustomLayoutsUntouched(t *testing.T) {
+	custom := `[ui.sidebar.spaces]
+rows = [["state_icon", { token = "$wsb_03", fg = "#FF8C32" }, "workspace", "git_status"], ["branch"]]
+
+[ui.sidebar.agents]
+rows = [[{ token = "$wsb_01", fg = "#000000" }, "state_icon", "machine", "workspace", "tab"], ["agent"]]
 `
-	plans, err := Plan([]byte(data))
+	candidate, lines, err := Preview([]byte(custom), ModeSetup)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, plan := range plans {
-		if !plan.Changed() || plan.Target == nil {
-			t.Fatalf("%s: custom layout kept", plan.Path)
-		}
-		var seen [8]bool
-		for n, row := range plan.Target {
-			if n == 0 && row[0].Name != "state_icon" {
-				t.Errorf("%s: state_icon not first", plan.Path)
-			}
-			start := 1
-			if n > 0 {
-				start = 0
-			}
-			for _, token := range row[start:] {
-				for i := range colors {
-					if token.Name == fmt.Sprintf("$wsb_%02d", i+1) {
-						if seen[i] {
-							t.Errorf("%s: marker repeated", plan.Path)
-						}
-						seen[i] = true
-						if token.FG == nil || *token.FG != colors[i] {
-							t.Errorf("%s: wrong palette for %s", plan.Path, token.Name)
-						}
-					}
-				}
-			}
-		}
-		for i := range seen {
-			if !seen[i] {
-				t.Errorf("%s: marker %d missing from target", plan.Path, i+1)
-			}
+	if string(candidate) != custom {
+		t.Fatalf("setup touched a custom layout:\n%s", candidate)
+	}
+	for _, line := range lines {
+		if !strings.Contains(line, "KEEP") {
+			t.Errorf("custom layout planned an edit: %q", line)
 		}
 	}
 }
 
-func TestPlanOverridesSortedAndIndependent(t *testing.T) {
-	data := standard + `
-[ui.sidebar.agents.rows_by_agent]
-zebra = [["custom"]]
-atlas = [[{"token" = "$wsb_03", "fg" = "#FF8C32"}, "workspace"]]
+func TestResetupRestylesAndPlacesAfterUniqueStateIcon(t *testing.T) {
+	messy := `[ui.sidebar.spaces]
+# comment kept
+rows = [["git_status", "$wsb_05", "state_icon", "$wsb_01", "workspace"], ["branch"]]
+
+[ui.sidebar.agents]
+rows = [[{ token = "$wsb_02", fg = "#123123" }, "state_icon", "machine", "workspace", "tab"], ["agent"]]
 `
-	plans, err := Plan([]byte(data))
+	candidate, _, err := Preview([]byte(messy), ModeResetup)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plans) != 4 {
-		t.Fatalf("plans=%d want base layouts plus both overrides", len(plans))
+	out := string(candidate)
+	if !strings.Contains(out, `# comment kept`) || !strings.Contains(out, `"git_status"`) ||
+		!strings.Contains(out, `"branch"`) || !strings.Contains(out, `"machine", "workspace", "tab"`) {
+		t.Fatalf("other elements lost:\n%s", out)
 	}
-	if plans[2].Override != 1 || plans[2].Path != "ui.sidebar.agents.rows_by_agent" || !strings.Contains(data, "atlas") {
-		t.Fatalf("override order: %+v", plans[2])
+	if strings.Contains(out, "#123123") {
+		t.Fatal("custom marker fg survived resetup")
 	}
-	if !plans[3].Changed() {
-		t.Error("non-standard override kept")
+	first := strings.Index(out, `"state_icon", { token = "$wsb_01"`)
+	if first < 0 {
+		t.Fatalf("block not after state_icon:\n%s", out)
 	}
-	// An already-standard override produces no edit; base sections stay planned.
-	data = standard + "\n[ui.sidebar.agents.rows_by_agent]\natlas = [" + marshalRow(t, targetRows([]string{"agent"}, "machine", "workspace", "tab")[0]) + ", [\"agent\"]]\n"
-	plans, err = Plan([]byte(data))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if plans[2].Changed() {
-		t.Error("standard override reported an edit")
+	// Stable on repetition.
+	again, _, err := Preview(candidate, ModeResetup)
+	if err != nil || string(again) != out {
+		t.Fatalf("resetup not idempotent: %v", err)
 	}
 }
 
-func marshalRow(t *testing.T, row []doctor.Token) string {
-	t.Helper()
-	parts := make([]string, 0, len(row))
-	for _, token := range row {
-		if token.FG == nil {
-			parts = append(parts, fmt.Sprintf("%q", token.Name))
-			continue
-		}
-		parts = append(parts, fmt.Sprintf("{ token = %q, fg = %q }", token.Name, *token.FG))
-	}
-	return "[" + strings.Join(parts, ", ") + "]"
-}
-
-func TestPlanRefusals(t *testing.T) {
-	cases := map[string][]byte{
-		"invalid TOML":     []byte("[broken"),
-		"missing ui":       []byte("[terminal]\ndefault_shell = \"/bin/sh\"\n"),
-		"missing sidebar":  []byte("[ui]\n"),
-		"scalar rows":      []byte("[ui.sidebar.spaces]\nrows = 3\n[ui.sidebar.agents]\nrows = []\n"),
-		"row element":      []byte("[ui.sidebar.spaces]\nrows = [[3]]\n[ui.sidebar.agents]\nrows = []\n"),
-		"styled token":     []byte("[ui.sidebar.spaces]\nrows = [[{\"fg\" = \"#fff\"}]]\n[ui.sidebar.agents]\nrows = []\n"),
-		"seventeen rows":   byteRows(t, 17, 1),
-		"seventeen tokens": byteRows(t, 1, 17),
-	}
-	for name, input := range cases {
-		t.Run(name, func(t *testing.T) {
-			_, err := Plan(input)
-			if !errors.Is(err, ErrInvalidTOML) && !errors.Is(err, ErrOverLimit) {
-				t.Fatalf("err=%v", err)
+func TestResetupAdjacentMarkersPreserveOtherBytes(t *testing.T) {
+	for _, tc := range []struct{ name, row, want string }{
+		{"leading multiline", "[ \"$wsb_01\",\r\n\t'$wsb_02',  'branch' ]", "[ \r\n\t  'branch' ]"},
+		{"all markers with trailing comma", `[ "$wsb_01", "$wsb_02", ]`, `[   ]`},
+		{"middle and trailing", `[ 'branch',"$wsb_01",'$wsb_02', { token = "git_status", fg = "#123123" }, "$wsb_08", ]`, `[ 'branch', { token = "git_status", fg = "#123123" } , ]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := "# keep\r\n[ui.sidebar.spaces]\r\nrows = [[\"state_icon\""
+			suffix := "] # keep here\r\n[ui.sidebar.agents]\r\nrows = [" + markerRow("workspace") + "]\r\n[ui.sidebar.agents.rows_by_agent]\r\n'agent' = [" + markerRow("tab") + "] # keep override\r\n"
+			in := prefix + `,"$wsb_08", 'workspace'], ` + tc.row + suffix
+			want := prefix + ", " + markerBlock() + `, 'workspace'], ` + tc.want + suffix
+			got, _, err := Preview([]byte(in), ModeResetup)
+			if err != nil || string(got) != want {
+				t.Fatalf("err=%v\ngot:  %q\nwant: %q", err, got, want)
+			}
+			if err := ValidateCandidate(got); err != nil {
+				t.Fatal(err)
+			}
+			again, _, err := Preview(got, ModeResetup)
+			if err != nil || string(again) != want {
+				t.Fatalf("repeat was not a byte-exact no-op: %v", err)
 			}
 		})
 	}
-	// Sixteen rows and sixteen tokens are within native limits and plan fine.
-	if _, err := Plan(byteRows(t, 16, 1)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Plan(byteRows(t, 1, 16)); err != nil {
-		t.Fatal(err)
-	}
 }
 
-func byteRows(t *testing.T, rows, tokens int) []byte {
-	t.Helper()
-	row := make([]string, 0, tokens)
-	for i := range tokens {
-		row = append(row, fmt.Sprintf("\"t%02d\"", i))
-	}
-	body := make([]string, 0, rows)
-	for range rows {
-		body = append(body, "["+strings.Join(row, ", ")+"]")
-	}
-	return []byte(fmt.Sprintf("[ui.sidebar.spaces]\nrows = [%s]\n[ui.sidebar.agents]\nrows = []\n", strings.Join(body, ", ")))
-}
-
-func TestPlanIgnoresForeignSections(t *testing.T) {
-	data := "[theme]\nname = \"custom\"\n\n[ui.keys]\nsave = \"ctrl+s\"\n" + standard
-	plans, err := Plan([]byte(data))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(plans) != 2 {
-		t.Fatalf("foreign keys changed projection count: %d", len(plans))
-	}
-}
-
-func TestPlanRowsByAgentShape(t *testing.T) {
-	for _, input := range []string{
-		"[ui.sidebar.agents]\nrows = []\nrows_by_agent = 42\n",
-		"[ui.sidebar.agents]\nrows = []\nrows_by_agent = []\n",
+func TestApplySplicesRejectsInvalidSpans(t *testing.T) {
+	for _, edits := range [][]splice{
+		{{0, 3, ""}, {1, 2, ""}}, {{-1, 0, ""}}, {{3, 5, ""}}, {{2, 1, ""}},
 	} {
-		data := "[ui.sidebar.spaces]\nrows = []\n" + input
-		if _, err := Plan([]byte(data)); !errors.Is(err, ErrInvalidTOML) {
-			t.Errorf("%q: err=%v", data, err)
-		}
-	}
-	// A scalar override value is refused even when rows_by_agent is a table.
-	data := "[ui.sidebar.spaces]\nrows = []\n[ui.sidebar.agents]\nrows = []\n[ui.sidebar.agents.rows_by_agent]\nclaude = 42\n"
-	if _, err := Plan([]byte(data)); !errors.Is(err, ErrInvalidTOML) {
-		t.Fatalf("scalar override: err=%v", err)
-	}
-}
-
-func TestPlanExactMarkerNames(t *testing.T) {
-	data := `[ui.sidebar.spaces]
-rows = [["$wsb_010"]]
-[ui.sidebar.agents]
-rows = []
-`
-	plans, err := Plan([]byte(data))
-	if err != nil {
-		t.Fatal(err)
-	}
-	seen := false
-	for _, token := range plans[0].Current[0] {
-		if token.Name == "$wsb_01" {
-			seen = true
-		}
-	}
-	if seen {
-		t.Error("$wsb_010 matched as $wsb_01")
-	}
-}
-
-func TestPlanOverrideOrderIsCaseSensitiveAndOrdinalBound(t *testing.T) {
-	data := "[ui.sidebar.spaces]\nrows = []\n[ui.sidebar.agents]\nrows = []\n" +
-		"[ui.sidebar.agents.rows_by_agent]\nAtlas = [[\"atlas-row\"]]\natlas = [[\"lower-atlas-row\"]]\n"
-	plans, err := Plan([]byte(data))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(plans) != 4 {
-		t.Fatalf("plans=%d", len(plans))
-	}
-	if plans[2].Override != 1 || len(plans[2].Current) != 1 || plans[2].Current[0][0].Name != "atlas-row" {
-		t.Errorf("uppercase key must sort first and keep its own rows: %+v", plans[2])
-	}
-	if plans[3].Override != 2 || plans[3].Current[0][0].Name != "lower-atlas-row" {
-		t.Errorf("lowercase key must follow: %+v", plans[3])
-	}
-}
-
-func TestPlanBaseSectionsIndependentOfOverrides(t *testing.T) {
-	data := standard + "\n[ui.sidebar.agents.rows_by_agent]\nclaude = [[\"custom\"]]\n"
-	plans, err := Plan([]byte(data))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(plans) != 3 {
-		t.Fatalf("plans=%d", len(plans))
-	}
-	if plans[0].Changed() || plans[1].Changed() {
-		t.Error("standard base sections must stay Keep while overrides change")
-	}
-	if !plans[2].Changed() {
-		t.Error("non-standard override kept")
-	}
-}
-
-func TestDecodeStyledRejectsMalformedFields(t *testing.T) {
-	cases := []string{
-		`{"token" = 42}`,
-		`{"fg" = "#fff"}`,
-		`{"token" = "x", "fg" = 42}`,
-		`{"token" = "x", "rules" = 42}`,
-		`{"token" = "x", "rules" = [42]}`,
-		`{"token" = "x", "rules" = [{"fg" = 42}]}`,
-	}
-	for _, raw := range cases {
-		var value map[string]any
-		if err := toml.Unmarshal([]byte("v = "+raw), &value); err != nil {
-			t.Skipf("fixture not TOML: %v", err)
-		}
-		if _, ok := decodeStyled(value["v"].(map[string]any)); ok {
-			t.Errorf("accepted malformed token %s", raw)
+		if _, err := applySplices("abc", edits); !errors.Is(err, ErrAmbiguousDoc) {
+			t.Fatalf("edits=%v err=%v", edits, err)
 		}
 	}
 }
 
-func TestPlanRulesLimit(t *testing.T) {
-	rules := func(n int) string {
-		items := make([]string, 0, n)
-		for range n {
-			items = append(items, `{ fg = "#fff" }`)
-		}
-		return "[" + strings.Join(items, ", ") + "]"
+func TestManualRefusals(t *testing.T) {
+	cases := map[string]string{
+		"unmarked non-golden": "[ui.sidebar.spaces]\nrows = [[\"git_status\"]]\n[ui.sidebar.agents]\nrows = []\n",
+		"comment in rows":     "[ui.sidebar.spaces]\nrows = [\n  # inline\n  [\"state_icon\", \"workspace\"], [\"branch\", \"git_status\"]]\n[ui.sidebar.agents]\nrows = []\n",
+		"multiline string":    "[ui.sidebar.spaces]\nrows = [\n  \"\"\"\n  x\n  \"\"\"\n]\n[ui.sidebar.agents]\nrows = []\n",
+		"invalid toml":        "[broken",
 	}
-	data := func(rulesValue string) []byte {
-		return []byte("[ui.sidebar.spaces]\nrows = [[{ token = \"x\", rules = " + rulesValue + " }]]\n[ui.sidebar.agents]\nrows = []\n")
-	}
-	if _, err := Plan(data(rules(16))); err != nil {
-		t.Fatalf("16 rules refused: %v", err)
-	}
-	if _, err := Plan(data(rules(17))); !errors.Is(err, ErrOverLimit) {
-		t.Fatalf("17 rules: err=%v", err)
-	}
-}
-
-// TargetComposition pins the approved layout contract: marker order, palette,
-// trailing elements and second rows follow docs/SPECIFICATION.md and the
-// normative doctor fixture.
-func TestTargetCompositionMatchesSpecification(t *testing.T) {
-	spaces := targetRows([]string{"branch", "git_status"}, "workspace")
-	wantNames := [][]string{
-		{"state_icon", "$wsb_01", "$wsb_02", "$wsb_03", "$wsb_04", "$wsb_05", "$wsb_06", "$wsb_07", "$wsb_08", "workspace"},
-		{"branch", "git_status"},
-	}
-	if len(spaces) != len(wantNames) {
-		t.Fatalf("spaces rows=%d", len(spaces))
-	}
-	for r, want := range wantNames {
-		if len(spaces[r]) != len(want) {
-			t.Fatalf("spaces row %d: %d tokens", r, len(spaces[r]))
-		}
-		for c, name := range want {
-			token := spaces[r][c]
-			if token.Name != name {
-				t.Errorf("spaces[%d][%d]=%q want %q", r, c, token.Name, name)
-			}
-			if name[:4] == "$wsb" && token.FG == nil {
-				t.Errorf("spaces[%d][%d]: missing palette", r, c)
-			} else if name[:4] == "$wsb" {
-				slot, _ := strconv.Atoi(name[5:])
-				if slot >= 1 && slot <= 8 && *token.FG != colors[slot-1] {
-					t.Errorf("spaces[%d][%d]: palette %s", r, c, *token.FG)
+	for name, data := range cases {
+		for _, mode := range []Mode{ModeSetup, ModeResetup} {
+			t.Run(name+"/"+fmt.Sprint(mode), func(t *testing.T) {
+				if _, _, err := Preview([]byte(data), mode); !errors.Is(err, ErrAmbiguousDoc) && !errors.Is(err, ErrInvalidTOML) {
+					t.Fatalf("err=%v", err)
 				}
-			}
+			})
 		}
 	}
-	agents := targetRows([]string{"agent"}, "machine", "workspace", "tab")
-	if agents[1][0].Name != "agent" || agents[0][9].Name != "machine" || agents[0][10].Name != "workspace" || agents[0][11].Name != "tab" {
-		t.Errorf("agents tails: %+v", agents)
+	// Resetup needs exactly one state_icon per section.
+	dupIcon := strings.Replace(goldenUnmarked, `"state_icon", "workspace"`, `"state_icon", "state_icon", "workspace"`, 1)
+	if _, _, err := Preview([]byte(dupIcon), ModeResetup); !errors.Is(err, ErrAmbiguousDoc) {
+		t.Fatalf("duplicate state_icon accepted: %v", err)
+	}
+	noIcon := strings.Replace(goldenUnmarked, `"state_icon", `, "", 1)
+	if _, _, err := Preview([]byte(noIcon), ModeResetup); !errors.Is(err, ErrAmbiguousDoc) {
+		t.Fatalf("missing state_icon accepted: %v", err)
+	}
+	// Unmarked overrides have no proven template: manual, not guessed.
+	override := goldenUnmarked + "\n[ui.sidebar.agents.rows_by_agent]\nclaude = [[\"state_icon\", \"machine\", \"workspace\", \"tab\"]]\n"
+	if _, _, err := Preview([]byte(override), ModeSetup); !errors.Is(err, ErrAmbiguousDoc) {
+		t.Fatalf("unmarked override guessed: %v", err)
+	}
+}
+
+func TestOverrideOrdinalsSortedCaseSensitive(t *testing.T) {
+	wrong := strings.Replace(markerRow("workspace"), fmt.Sprintf(`fg = "%s" }`, colors[7]), `fg = "#000000" }`, 1)
+	data := standard + "\n[ui.sidebar.agents.rows_by_agent]\nZed = [" + wrong + "]\natlas = [" + markerRow("machine", "workspace", "tab") + "]\n"
+	candidate, lines, err := Preview([]byte(data), ModeResetup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "RESTYLE ui.sidebar.agents.rows_by_agent #1") {
+		t.Errorf("Zed not restyled first:\n%s", joined)
+	}
+	if strings.Contains(joined, "Zed") || strings.Contains(joined, "atlas") {
+		t.Errorf("arbitrary override keys disclosed:\n%s", joined)
+	}
+	if strings.Contains(string(candidate), "#000000") {
+		t.Error("override fg not restored")
+	}
+}
+
+func TestGoldenProvenanceHash(t *testing.T) {
+	skeleton := string(StandardSkeleton())
+	sum := sha256.Sum256([]byte(skeleton))
+	// Recorded provenance hash of the skeleton bytes; any edit invalidates it.
+	const recorded = "a7db0a1666bae6f0605c0fbd217c50e5ffde616a8455e2b00d96dd8446e30f7c"
+	if fmt.Sprintf("%x", sum) != recorded {
+		t.Fatalf("skeleton hash %x != recorded %s", sum, recorded)
+	}
+	if !strings.Contains(skeleton, "src/main.rs:355,366") {
+		t.Fatal("provenance comment missing")
+	}
+	// The skeleton body must decode to the pinned default layouts.
+	rows, err := parseRowsForTest([]byte(skeleton))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(rows) != fmt.Sprint([][]string{{"state_icon", "workspace"}, {"branch", "git_status"}, {"state_icon", "machine", "workspace", "tab"}, {"agent"}}) {
+		t.Fatalf("skeleton differs from pinned defaults: %v", rows)
+	}
+}
+
+func parseRowsForTest(data []byte) ([][]string, error) {
+	doc, err := parseDocument(data)
+	if err != nil {
+		return nil, err
+	}
+	var out [][]string
+	for _, section := range doc.sections {
+		lines := splitLines(doc.raw)
+		line := lines[section.header]
+		eq := strings.Index(line.text, "=")
+		pos := line.start + eq + 1
+		for doc.raw[pos] == ' ' || doc.raw[pos] == '\t' {
+			pos++
+		}
+		valueEnd, ok := valueSpan(doc.raw, pos)
+		if !ok {
+			return nil, ErrAmbiguousDoc
+		}
+		for _, row := range innerArraySpans(doc.raw, pos, valueEnd) {
+			var names []string
+			for _, tok := range tokenSpans(doc.raw, row[0], row[1]) {
+				names = append(names, tokenLabel(doc.raw[tok[0]:tok[1]]))
+			}
+			out = append(out, names)
+		}
+	}
+	return out, nil
+}
+
+func TestValidateCandidateGuards(t *testing.T) {
+	if err := ValidateCandidate([]byte("[broken")); !errors.Is(err, ErrInvalidTOML) {
+		t.Fatalf("invalid TOML: %v", err)
+	}
+	rows := make([]string, 0, 17)
+	for i := range 17 {
+		rows = append(rows, fmt.Sprintf("[%q]", i))
+	}
+	over := "[ui.sidebar.spaces]\nrows = [" + strings.Join(rows, ",") + "]\n[ui.sidebar.agents]\nrows = []\n"
+	if err := ValidateCandidate([]byte(over)); !errors.Is(err, ErrOverLimit) {
+		t.Fatalf("row limit: %v", err)
+	}
+	fits := "[ui.sidebar.spaces]\nrows = [" + strings.Join(rows[:16], ",") + "]\n[ui.sidebar.agents]\nrows = []\n"
+	if err := ValidateCandidate([]byte(fits)); err != nil {
+		t.Fatalf("16 rows refused: %v", err)
+	}
+}
+
+// TestPreviewFuzzInvariants exercises deterministic pseudo-random documents:
+// no panics, structural validity of every accepted candidate, byte-stable
+// re-preview and preserved comments.
+func TestPreviewFuzzInvariants(t *testing.T) {
+	rng := rand.New(rand.NewSource(46_03))
+	tokens := []string{`"state_icon"`, `"$wsb_01"`, `{ token = "$wsb_03", fg = "#FF8C32" }`, `"workspace"`, `"git_status"`, `"machine"`, `"tab"`, `"agent"`, `"branch"`, `"$foreign_key"`, `{ token = "$wsb_08", fg = "#FF5252" }`}
+	for iteration := range 300 {
+		rowCount := 1 + rng.Intn(3)
+		rows := make([]string, 0, rowCount)
+		for i := 0; i < rowCount; i++ {
+			tokenCount := 1 + rng.Intn(6)
+			toks := make([]string, 0, tokenCount)
+			for j := 0; j < tokenCount; j++ {
+				toks = append(toks, tokens[rng.Intn(len(tokens))])
+			}
+			rows = append(rows, "["+strings.Join(toks, ", ")+"]")
+		}
+		comment := ""
+		if rng.Intn(2) == 0 {
+			comment = "# fuzz comment " + fmt.Sprint(iteration) + "\n"
+		}
+		data := comment + "[ui.sidebar.spaces]\nrows = [" + strings.Join(rows, ", ") + "]\n\n[ui.sidebar.agents]\nrows = [[]]\n"
+		for _, mode := range []Mode{ModeSetup, ModeResetup} {
+			candidate, _, err := Preview([]byte(data), mode)
+			if err != nil {
+				if !errors.Is(err, ErrAmbiguousDoc) && !errors.Is(err, ErrInvalidTOML) {
+					t.Fatalf("iteration=%d mode=%d unexpected err=%v data=%s", iteration, mode, err, data)
+				}
+				continue
+			}
+			if err := validateShape(candidate); err != nil {
+				t.Fatalf("iteration=%d mode=%d invalid candidate: %v\n%s", iteration, mode, err, candidate)
+			}
+			again, _, err := Preview(candidate, mode)
+			if err != nil || string(again) != string(candidate) {
+				t.Fatalf("iteration=%d mode=%d unstable preview: %v", iteration, mode, err)
+			}
+			if comment != "" && !strings.Contains(string(candidate), comment) {
+				t.Fatalf("iteration=%d comment lost:\n%s", iteration, candidate)
+			}
+		}
 	}
 }

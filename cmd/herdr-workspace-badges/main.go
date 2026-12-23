@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"github.com/roman-kozin/herdr-workspace-badges/internal/hook"
+	"github.com/roman-kozin/herdr-workspace-badges/internal/setup"
 )
 
 func pluginInvocation(env func(string) string) bool {
@@ -21,12 +22,25 @@ func pluginInvocation(env func(string) string) bool {
 }
 
 func run(argv []string, env func(string) string, parent int) error {
+	return runWithConfigIO(argv, env, parent, os.Stdin, os.Stderr, func() bool { return isTTY(os.Stdin.Fd()) }, prodOps)
+}
+
+func runWithConfigIO(argv []string, env func(string) string, parent int, in io.Reader, out io.Writer, tty func() bool, configOps func() (setup.Ops, error)) error {
 	switch {
 	case len(argv) == 2 && argv[1] == "reset":
 		if pluginInvocation(env) {
 			return errors.New("Reset is a manual command, not a plugin invocation")
 		}
 		return runReset(os.Stdin, os.Stderr, func() bool { return isTTY(os.Stdin.Fd()) }, env("HERDR_SOCKET_PATH"))
+	case len(argv) == 2 && (argv[1] == "setup" || argv[1] == "resetup"):
+		if pluginInvocation(env) {
+			return errors.New("Setup and resetup are manual commands, not plugin invocations")
+		}
+		ops, opsErr := configOps()
+		if opsErr != nil {
+			return opsErr
+		}
+		return runManualConfig(in, out, tty, env, argv[1], ops)
 	case len(argv) == 2 && argv[1] == "doctor":
 		return runDoctor(os.Stdout, env, os.LookupEnv, parent)
 	case len(argv) == 1:
