@@ -242,7 +242,7 @@ func TestRunConfigCommandSetupReportsRefreshFailureHonestly(t *testing.T) {
 	err := runConfigCommand(strings.NewReader("YES\n"), &out, func() bool { return true }, env, "setup",
 		func(string) error { return errors.New("endpoint refused") },
 		func(string) error { return nil }, setup.RealOps())
-	if err == nil || !strings.Contains(err.Error(), "config step finished; session refresh failed") {
+	if err == nil || !strings.Contains(err.Error(), "config unchanged but session refresh failed") || !strings.Contains(err.Error(), "run Refresh manually") {
 		t.Fatalf("err=%v", err)
 	}
 }
@@ -322,7 +322,7 @@ func TestRunConfigCommandEmptyFileIsManual(t *testing.T) {
 	}
 	var out strings.Builder
 	err := runConfigCommand(strings.NewReader("YES\n"), &out, func() bool { return true }, env, "setup", nil, func(string) error { return nil }, setup.RealOps())
-	if err == nil || !strings.Contains(err.Error(), "empty config file; manual repair required") {
+	if err == nil || !strings.Contains(err.Error(), "empty config file") || !strings.Contains(err.Error(), "manual repair required") || !strings.Contains(err.Error(), "no config written") {
 		t.Fatalf("err=%v", err)
 	}
 	before, _ := os.ReadFile(path)

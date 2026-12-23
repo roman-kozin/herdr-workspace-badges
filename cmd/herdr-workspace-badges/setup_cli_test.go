@@ -68,7 +68,7 @@ func TestSetupCLIFakeSocket(t *testing.T) {
 		{"no-op config drift", "config changed after preview", true, 2},
 		{"config identity drift", "config changed after preview", true, 2},
 		{"endpoint drift", "setup re-preflight failed", false, 1},
-		{"endpoint drift before Refresh", "config step finished; session refresh failed", true, 2},
+		{"endpoint drift before Refresh", "config unchanged but session refresh failed", true, 2},
 		{"protocol before YES", "setup preflight failed; no config written: unsupported", false, 1},
 		{"protocol after YES", "setup re-preflight failed; no config written: unsupported", false, 2},
 	} {

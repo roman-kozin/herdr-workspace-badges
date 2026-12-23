@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -21,6 +22,19 @@ var (
 	ErrRollbackHeld      = errors.New("publish validation failed; backup retained for manual recovery")
 	ErrPostValidateDrift = errors.New("published config changed after validation; backup retained for manual recovery")
 )
+
+// retentionError decorates a fail-closed retention sentinel with the safely
+// quoted target and preserved backup paths and a concrete manual step. It never
+// embeds configuration content.
+func retentionError(target, backup string, err error) error {
+	switch {
+	case errors.Is(err, ErrRollbackHeld):
+		return fmt.Errorf("%w: target %q; previous config preserved at %q; manual recovery: review the target, then copy the preserved backup back to it only if the review confirms it is correct", ErrRollbackHeld, target, backup)
+	case errors.Is(err, ErrPostValidateDrift):
+		return fmt.Errorf("%w: target %q; preserved backup %q; manual recovery: review the target and the preserved backup, then reconcile them by hand", ErrPostValidateDrift, target, backup)
+	}
+	return err
+}
 
 // Ops are the injectable filesystem boundaries of Apply. Validate receives
 // the exact physical path and the bytes expected at that path; production
@@ -210,28 +224,30 @@ func Apply(path string, previewInfo os.FileInfo, original []byte, ops Ops, mode 
 		return Result{}, err
 	}
 	if err := ops.SyncDir(filepath.Dir(path)); err != nil {
-		return rollback(path, backup, backupInfo, previewInfo.Mode().Perm(), original, tempInfo, candidate, ops)
+		res, rerr := rollback(path, backup, backupInfo, previewInfo.Mode().Perm(), original, tempInfo, candidate, ops)
+		return res, retentionError(path, backup, rerr)
 	}
 	published, statErr := ops.Lstat(path)
 	got, readErr := ops.ReadFile(path)
 	if statErr != nil || readErr != nil || !os.SameFile(tempInfo, published) || !equalBytes(got, candidate) {
-		return Result{}, ErrRollbackHeld
+		return Result{}, retentionError(path, backup, ErrRollbackHeld)
 	}
 	if err := validatePath(path, tempInfo, candidate, ops); err != nil {
 		if errors.Is(err, ErrDrift) {
-			return Result{}, ErrPostValidateDrift
+			return Result{}, retentionError(path, backup, ErrPostValidateDrift)
 		}
-		return rollback(path, backup, backupInfo, previewInfo.Mode().Perm(), original, tempInfo, candidate, ops)
+		res, rerr := rollback(path, backup, backupInfo, previewInfo.Mode().Perm(), original, tempInfo, candidate, ops)
+		return res, retentionError(path, backup, rerr)
 	}
 	published, statErr = ops.Lstat(path)
 	publishedBytes, readErr := ops.ReadFile(path)
 	if statErr != nil || readErr != nil || !os.SameFile(tempInfo, published) || guardFile(published) != nil ||
 		published.Mode().Perm() != info.Mode().Perm() || !equalBytes(publishedBytes, candidate) ||
 		!matchesBackup(backup, backupInfo, original, ops) {
-		return Result{}, ErrPostValidateDrift
+		return Result{}, retentionError(path, backup, ErrPostValidateDrift)
 	}
 	if !removeIfSame(backup, backupInfo, ops) {
-		return Result{}, ErrRollbackHeld
+		return Result{}, retentionError(path, backup, ErrRollbackHeld)
 	}
 	return Result{}, nil
 }
@@ -471,14 +487,20 @@ func ApplyCreate(path string, candidate []byte, ops Ops) (Result, error) {
 		return fail(errors.New("config file appeared before publish; no replacement performed; run again after manual review"))
 	}
 	os.Remove(tempPath)
-	if err := ops.SyncDir(dir); err != nil {
-		return Result{}, err
-	}
+	syncErr := ops.SyncDir(dir)
 	got, readErr := ops.ReadFile(path)
 	current, statErr := ops.Lstat(path)
-	if !(statErr == nil && readErr == nil && os.SameFile(published, current) && equalBytes(got, candidate)) {
-		return Result{}, ErrRollbackHeld
+	own := statErr == nil && readErr == nil && os.SameFile(published, current) && guardFile(current) == nil && equalBytes(got, candidate)
+	if !own {
+		// The published path is gone or externally changed: never overwrite it.
+		// This is the create path, so there is no backup to point at.
+		if syncErr != nil {
+			return Result{}, fmt.Errorf("config published to %q but directory sync failed and the published file is not confirmed as ours; manual review required: %w", path, syncErr)
+		}
+		return Result{}, fmt.Errorf("config published to %q but the published file is not confirmed as ours; manual review required before retrying setup", path)
 	}
+	// The file is preserved and ours: do not skip safe validation even when the
+	// directory sync failed.
 	if err := validatePath(path, published, candidate, ops); err != nil {
 		// Roll back only while the published file is still exactly ours.
 		final, finalStatErr := ops.Lstat(path)
@@ -491,6 +513,9 @@ func ApplyCreate(path string, candidate []byte, ops Ops) (Result, error) {
 		}
 		_ = ops.SyncDir(dir)
 		return Result{}, errors.New("created config failed validation; our own file removed")
+	}
+	if syncErr != nil {
+		return Result{}, fmt.Errorf("config created and validated at %q but directory sync failed; durability unconfirmed; run setup again to verify: %w", path, syncErr)
 	}
 	return Result{}, nil
 }

@@ -132,18 +132,18 @@ func runConfigCommand(in io.Reader, out io.Writer, tty func() bool, env func(str
 	creating := false
 	if os.IsNotExist(readErr) {
 		if command != "setup" {
-			return fmt.Errorf("%s found no config file; only setup creates one, after manual review of the target directory", command)
+			return fmt.Errorf("%s found no config file %q; only setup creates one; review the target directory manually before creating it", command, path)
 		}
 		creating = true
 		data = setup.StandardSkeleton()
 	} else if readErr != nil {
-		return fmt.Errorf("%s could not read the config file: %w", command, readErr)
+		return fmt.Errorf("%s could not read the config file %q: %w; no config written; review the file manually", command, path, readErr)
 	} else if len(bytes.TrimSpace(data)) == 0 {
-		return fmt.Errorf("%s found an empty config file; manual repair required", command)
+		return fmt.Errorf("%s found an empty config file %q; manual repair required; no config written", command, path)
 	}
 	candidate, lines, err := setup.Preview(data, mode)
 	if err != nil {
-		return fmt.Errorf("%s refused the config: %w", command, err)
+		return fmt.Errorf("%s refused the config %q: %w; no config written; review the file manually against the standard layout before retrying", command, path, err)
 	}
 	changed := !bytes.Equal(candidate, data)
 	if err := showPreview(out, command, path, lines, changed); err != nil {
@@ -186,8 +186,12 @@ func runConfigCommand(in io.Reader, out io.Writer, tty func() bool, env func(str
 		}
 	}
 	if command == "setup" {
+		tomlResult := "unchanged"
+		if !result.NoOp {
+			tomlResult = "written"
+		}
 		if err := refresh(socket); err != nil {
-			return fmt.Errorf("%s: config step finished; session refresh failed: %w", command, err)
+			return fmt.Errorf("%s: config %s but session refresh failed; run Refresh manually for the original session: %w", command, tomlResult, err)
 		}
 		if _, err := fmt.Fprintln(out, "setup: session refreshed."); err != nil {
 			return fmt.Errorf("setup: session refreshed; output failed: %w", err)
