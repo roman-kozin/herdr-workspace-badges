@@ -78,6 +78,12 @@
 
 Пользователь утвердил scoped Go/harness/docs + offline checks only после compat-plan DeepSeek Flash high и Kimi compat-review. База: `main` `9ac49120be8eca962a55c119c43613d0ecccce0c`. 0.9.5 — tested baseline, не exact release veto. [Диагностика, fail-closed и узкое исключение для toast](ARCHITECTURE.md#несовпадение-протокола-451); [матрица доказательств](TEST_PLAN.md#совместимость-api-451). Только локальная авторская дельта, независимое ревью отдельным поручением; без git writes, установки, live Herdr, конфигов, внешних запросов и зависимостей. Исторические результаты и минимум манифеста сохраняются. Допуска к реализации 4.6 нет: зафиксированы только [согласованные требования](ARCHITECTURE.md#setup-и-resetup-46-план).
 
+**Закрытие 4.5.1 по офлайн-критериям.** Дельта принята после офлайн-checkpoint Kimi compatsave-review, commit `main` `53e49c20b070877df282c91a48408589c093dacc` (parent `9ac4912…`, FF push владельца). Независимое result review APPROVED; Kimi compatdone-review APPROVED close. Пользователь выбрал закрыть 4.5.1 без живого стенда уведомлений: новая mock API не создаётся. **Ограничение остаётся явным:** реальная доставка и UX toast, а также ответ настоящего сервера при mismatch не проверены; 0.9.6 остаётся синтетическим сценарием, не заявлением поддержки. Открыт вход 4.6.1 — research only.
+
+### 4.6.1 — исследование Setup/config contract (только документирование)
+
+Прочитаны только закреплённые исходники Herdr v0.9.5 (`2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01`) через raw GitHub; `latest` и другие версии не применялись. Факты и хеши файлов — в [API_RESEARCH](API_RESEARCH.md#setup-и-config-contract-исследование-461-не-live). Кратко: [`herdr config check`](https://github.com/herdrdev/herdr/blob/2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01/src/cli.rs) — детерминированный read-only валидатор; неизвестные секции/ключи дают диагностику и nonzero exit; пути — `HERDR_CONFIG_PATH` → `XDG_CONFIG_HOME/herdr` → `$HOME/.config/herdr`; include не поддерживается; готового атомарного writer или блокировки для `config.toml` в исходниках нет (собственный путь записи сам Хerdr не атомарен). Реализации Setup/`resetup` (4.6.2) всё ещё нет; открывающий её gate — отдельное решение пользователя.
+
 ## Итоговая приёмка этапа 3
 
 | Критерий | Доказательства и границы |
