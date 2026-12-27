@@ -42,7 +42,7 @@ func plan(s snapshot, e *event) ([]patch, bool) {
 
 func planAssignments(s snapshot, e *event, change badges.Change) ([]patch, bool) {
 	refresh := e == nil
-	reset := change.Action == badges.Reset
+	changingAssignment := change.Action != badges.Reconcile
 	roots, primary := workspaceRoots(s)
 	assignments := make(map[string]badges.Assignment)
 	input := badges.Snapshot{Session: "validated local endpoint", Complete: true, Workspaces: make(map[string]badges.Workspace)}
@@ -225,7 +225,7 @@ func planAssignments(s snapshot, e *event, change badges.Change) ([]patch, bool)
 		}
 		matched := k == "" || want[k] == v && len(want) != 0 && v != ""
 		matches := func(a badges.Assignment) bool { mk, mv := marker(a); return a.Slot > 0 && mk == k && mv == v }
-		if reset {
+		if changingAssignment {
 			// A desired marker is not evidence that an existing marker is ours.
 			matched = k == "" || matches(assignments[root])
 		}

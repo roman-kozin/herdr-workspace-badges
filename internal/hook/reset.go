@@ -65,7 +65,7 @@ func ResetCLI(ctx context.Context, socket string, confirm func(roots, pins int) 
 			patches, warn := planAssignments(s, nil, badges.Change{Action: badges.Reset, Confirmed: true})
 			changed = len(patches) != 0
 			return patches, warn
-		}, true)
+		}, true, false)
 	})
 	return changed && err == nil, err
 }

@@ -118,7 +118,7 @@ func manual(ctx context.Context, socket string, peer int, discover, notify bool,
 		conn.Close()
 	}
 	return e.withLockedSnapshot(ctx, notify, func(s snapshot) error {
-		return e.applyPlan(ctx, nil, s, planner, false)
+		return e.applyPlan(ctx, nil, s, planner, false, false)
 	})
 }
 
@@ -144,10 +144,10 @@ func (e *endpoint) withLockedSnapshot(ctx context.Context, notify bool, apply fu
 }
 
 func (e *endpoint) reconcile(ctx context.Context, event *event, s snapshot) error {
-	return e.applyPlan(ctx, event, s, func(s snapshot) ([]patch, bool) { return plan(s, event) }, false)
+	return e.applyPlan(ctx, event, s, func(s snapshot) ([]patch, bool) { return plan(s, event) }, false, false)
 }
 
-func (e *endpoint) applyPlan(ctx context.Context, event *event, s snapshot, planner func(snapshot) ([]patch, bool), reset bool) error {
+func (e *endpoint) applyPlan(ctx context.Context, event *event, s snapshot, planner func(snapshot) ([]patch, bool), reset, checkFocus bool) error {
 	writes, replans := 0, 0
 	attempted := false
 	finish := func(err error) error {
@@ -173,7 +173,7 @@ func (e *endpoint) applyPlan(ctx context.Context, event *event, s snapshot, plan
 			if err != nil {
 				return finish(fmt.Errorf("prepatch snapshot: %w", err))
 			}
-			if !equal(s, fresh) {
+			if !equal(s, fresh) || checkFocus && s.focus != fresh.focus {
 				return finish(errStale)
 			}
 			var reply struct{ Type string }

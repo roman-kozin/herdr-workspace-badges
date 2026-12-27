@@ -73,17 +73,21 @@ type snapshot struct {
 	spaces map[string]space
 	panes  map[string]pane
 	tabs   map[string]tab
+	focus  PopupTarget
 }
 
 func (e *endpoint) snapshot(ctx context.Context) (snapshot, error) {
 	var reply struct {
 		Type     string
 		Snapshot struct {
-			Version    string
-			Protocol   int
-			Workspaces []space
-			Panes      []pane
-			Tabs       []tab
+			Version          string
+			Protocol         int
+			Workspaces       []space
+			Panes            []pane
+			Tabs             []tab
+			FocusedWorkspace string `json:"focused_workspace_id"`
+			FocusedTab       string `json:"focused_tab_id"`
+			FocusedPane      string `json:"focused_pane_id"`
 		}
 	}
 	if err := e.rpc(ctx, "session.snapshot", struct{}{}, &reply); err != nil {
@@ -93,7 +97,10 @@ func (e *endpoint) snapshot(ctx context.Context) (snapshot, error) {
 	if reply.Type != "session_snapshot" || !releaseVersion.MatchString(r.Version) || r.Protocol <= 0 || r.Workspaces == nil || r.Panes == nil || r.Tabs == nil {
 		return snapshot{}, errWire
 	}
-	s := snapshot{make(map[string]space), make(map[string]pane), make(map[string]tab)}
+	s := snapshot{
+		spaces: make(map[string]space), panes: make(map[string]pane), tabs: make(map[string]tab),
+		focus: PopupTarget{r.FocusedWorkspace, r.FocusedTab, r.FocusedPane},
+	}
 	for _, w := range r.Workspaces {
 		if w.ID == "" || s.spaces[w.ID].ID != "" || w.Count == nil || !w.Tree.valid() {
 			return snapshot{}, errWire

@@ -58,6 +58,7 @@ type testAPI struct {
 	ws, ps        []obj
 	calls, writes int
 	mutations     []string
+	focus         PopupTarget
 	intercept     func(*testAPI, string, obj) (any, bool)
 }
 
@@ -73,7 +74,7 @@ func (a *testAPI) result(method string, p obj) (any, bool) {
 			id := w["workspace_id"].(string)
 			ts = append(ts, obj{"tab_id": id + ":t1", "workspace_id": id})
 		}
-		return obj{"type": "session_snapshot", "snapshot": obj{"version": "0.9.5", "protocol": 22, "workspaces": a.ws, "panes": a.ps, "tabs": ts, "agents": []any{}, "layouts": []any{}}}, true
+		return obj{"type": "session_snapshot", "snapshot": obj{"version": "0.9.5", "protocol": 22, "workspaces": a.ws, "panes": a.ps, "tabs": ts, "agents": []any{}, "layouts": []any{}, "focused_workspace_id": a.focus.Workspace, "focused_tab_id": a.focus.Tab, "focused_pane_id": a.focus.Pane}}, true
 	}
 	var rows []obj
 	var field string
