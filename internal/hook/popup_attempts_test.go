@@ -1,0 +1,104 @@
+package hook
+
+import (
+	"context"
+	"io"
+	"strings"
+	"testing"
+)
+
+type attemptTTY struct {
+	wireTTY
+	keys   []string
+	output strings.Builder
+}
+
+func (t *attemptTTY) Write(p []byte) (int, error) { return t.output.Write(p) }
+
+func (t *attemptTTY) ReadKey() (string, error) {
+	if len(t.keys) == 0 {
+		return "", io.EOF
+	}
+	key := t.keys[0]
+	t.keys = t.keys[1:]
+	return key, nil
+}
+
+func TestPopupMetadataRPCAttempts(t *testing.T) {
+	const down = "\x1b[B"
+	const swap = "Swap with another automatic assignment?"
+	const reset = "Type RESET, then Enter. Esc cancels."
+	for _, tc := range []struct {
+		name, prompt   string
+		keys           []string
+		busy, positive bool
+	}{
+		{"Esc list", "Arrows / PgUp / PgDn / Home / End / Enter / Esc", []string{"\x1b"}, false, false},
+		{"Esc swap confirmation", swap, []string{down, "\r", "\x1b"}, false, false},
+		{"Esc reset confirmation", reset, []string{"\x1b[F", "\x1b[A", "\r", "\x1b"}, false, false},
+		{"decline swap", swap, []string{down, "\r", "n"}, false, false},
+		{"decline reset", reset, []string{"\x1b[F", "\x1b[A", "\r", "R", "\r"}, false, false},
+		{"busy Action", "", nil, true, false},
+		{"positive Pin", "Change Badge", []string{"\r"}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := popupFixture(t)
+			attempts, opens := 0, 0
+			// The fake Unix API intercepts the decoded request before selecting a reply.
+			a.mu.Lock()
+			a.intercept = func(_ *testAPI, method string, _ obj) (any, bool) {
+				switch method {
+				case "workspace.report_metadata", "pane.report_metadata":
+					attempts++
+				case "plugin.pane.open":
+					opens++
+					if opens == 1 {
+						return obj{"type": "ok"}, true
+					}
+					return "ui_busy", true
+				}
+				return nil, false
+			}
+			a.mu.Unlock()
+			ctx := context.Background()
+			if tc.busy {
+				env := lookup(pickerEnv(b, false))
+				if err := ChangeBadge(ctx, env, b.Peer); err != nil {
+					t.Fatal(err)
+				}
+				a.mu.Lock()
+				prime := attempts
+				attempts = 0
+				a.mu.Unlock()
+				if prime != 0 {
+					t.Fatalf("priming metadata attempts: %d", prime)
+				}
+				if err := ChangeBadge(ctx, env, b.Peer); err == nil || !strings.Contains(err.Error(), "already open") {
+					t.Fatalf("busy: %v", err)
+				}
+			} else {
+				env := pickerEnv(b, true)
+				value, err := encodePopupBinding(b)
+				if err != nil {
+					t.Fatal(err)
+				}
+				env[popupEnv] = value
+				tty := &attemptTTY{keys: tc.keys}
+				if err := RunPicker(ctx, lookup(env), tty); err != nil || !tty.restored || len(tty.keys) != 0 {
+					t.Fatalf("picker: %v, restored=%t, unused keys=%d", err, tty.restored, len(tty.keys))
+				}
+				if !strings.Contains(tty.output.String(), tc.prompt) {
+					t.Fatalf("picker never displayed %q", tc.prompt)
+				}
+			}
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if tc.busy && opens != 2 {
+				t.Fatalf("open attempts: %d", opens)
+			}
+			if tc.positive && attempts == 0 || !tc.positive && attempts != 0 {
+				t.Fatalf("metadata write attempts: %d", attempts)
+			}
+		})
+	}
+}
