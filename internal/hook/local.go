@@ -215,7 +215,8 @@ func (e *endpoint) rpc(ctx context.Context, method string, params any, result an
 		if json.Unmarshal(reply.Error, &body) != nil || body.Code == "" || body.Message == nil {
 			return errWire
 		}
-		if method == "workspace.report_metadata" && body.Code == "workspace_not_found" || method == "pane.report_metadata" && body.Code == "pane_not_found" {
+		if method == "workspace.report_metadata" && body.Code == "workspace_not_found" || method == "pane.report_metadata" && body.Code == "pane_not_found" ||
+			method == "plugin.pane.open" && body.Code == "ui_busy" {
 			return rpcError(body.Code)
 		}
 		return rpcError("API rejected request")

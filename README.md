@@ -8,7 +8,17 @@ A planned Go plugin for the built-in expanded Spaces and Agents sidebar in [Herd
 
 **Compatibility (4.5.1).** Herdr 0.9.5 is the live-tested baseline, not an exact release requirement. The local API must return a complete, valid snapshot with integer protocol 22. The same protocol does not guarantee unchanged behavior; untested releases are not supported by this evidence. On a confirmed mismatch, commands fail with the expected and actual protocol and advice to update the plugin. Doctor marks only its live check `UNCHECKED`; it still checks the config independently. Startup and the Refresh/Clear Plugin Actions may make one silent notification attempt after releasing the session lock. There is no delivery guarantee, especially without a foreground client. See the [compatibility matrix](docs/TEST_PLAN.md#совместимость-api-451). Stage 4.5.1 was closed against these offline criteria by user decision; no live notification stand or mock API was built, so real toast delivery remains unproven. Stage 4.6.1 (read-only research of the Herdr 0.9.5 config contract for the planned Setup) is documented in [API_RESEARCH](docs/API_RESEARCH.md#setup-и-config-contract-исследование-461-не-live); Setup itself stays unimplemented.
 
-**Planned Change Badge (not available yet).** The native popup is shared by clients viewing the same tab. Their keystrokes can mix, and any of those clients can confirm a change, including Reset (which removes all pins in the selected session). Use the popup only when you trust the other viewers not to type. It acts on the original verified target or refuses; it cannot guarantee which client sees or confirms it.
+**Change Badge (5.4, offline prototype).** Registration exists only in the [isolated fixture](testdata/popup/herdr-plugin.toml); there is no installed Action or default binding. The native popup is shared by clients viewing the same tab. Their keystrokes can mix, and any of them can confirm a change, including Reset (which removes all pins in the selected session). Use it only when you trust the other viewers not to type. A mismatch cancels rather than retargeting to the current focus. The checks do not authenticate the caller or viewers, or make popup placement conditional. If a popup is already open, Change Badge stops without retrying.
+
+Optional keybind example, checked against Herdr 0.9.5 source **only**, not run live or applied. Check the chord for conflicts before any future use:
+
+```toml
+[[keys.command]]
+key = "prefix+f12"
+type = "plugin_action"
+command = "herdr-workspace-badges.change-badge"
+description = "Change Badge"
+```
 
 **Planned lifecycle (not available yet).** Assignments and pins will live only in Herdr metadata. A new server process calculates them from scratch, including after restore or live handoff. There is no TTL, daemon, automatic cleanup, or extra cleanup popup. If the last reconciliation is missed and no further events arrive, the badges may stay stale until the next applicable event or a manual Refresh.
 
@@ -33,7 +43,7 @@ Use **Reset** only when you intentionally want to redistribute the badges and re
 
 Manual CLI usage: `herdr-workspace-badges reset` (no flags, including `--yes` and `--help`). Inside Herdr, use the inherited `HERDR_SOCKET_PATH`; outside Herdr, explicitly set it to the absolute physical path of the intended session’s local API socket. There is no socket discovery, server startup, or fallback. Check the target; a valid socket can still belong to the wrong session.
 
-The command requires a terminal on stdin, shows the target and preflight counts on stderr, warns about losing all pins, and asks you to type `RESET` and press Enter. Piped input, EOF before a complete line, declining, or a change detected before the first write cancels without writing. A failure after a write is attempted can leave a partial or unknown result. Success or no changes needed returns 0; cancellation and errors return 1. The shared badge-management popup’s **Reset** entry is planned for stage 5 only. There will be no separate Reset Action.
+The command requires a terminal on stdin, shows the target and preflight counts on stderr, warns about losing all pins, and asks you to type `RESET` and press Enter. Piped input, EOF before a complete line, declining, or a change detected before the first write cancels without writing. A failure after a write is attempted can leave a partial or unknown result. Success or no changes needed returns 0; cancellation and errors return 1. The shared badge-management popup includes a separately confirmed **Reset** entry in the offline 5.4 prototype. There is no separate Reset Action.
 
 Setup and `resetup` are not implemented. The [approved 4.6 requirements](docs/ARCHITECTURE.md#setup-и-resetup-46-план) specify exact `YES` confirmation for those commands; Reset still requires `RESET`.
 

@@ -1,0 +1,19 @@
+# Isolated offline fixture. The placeholder is not an install path.
+id = "herdr-workspace-badges"
+name = "Workspace Badges popup fixture"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+platforms = ["macos", "linux"]
+
+[[actions]]
+id = "change-badge"
+title = "Change Badge"
+command = ["/isolated-fixture/herdr-workspace-badges", "change-badge"]
+
+[[panes]]
+id = "badge-picker"
+title = "Change Badge"
+placement = "popup"
+width = "80%"
+height = "75%"
+command = ["/isolated-fixture/herdr-workspace-badges", "badge-picker"]

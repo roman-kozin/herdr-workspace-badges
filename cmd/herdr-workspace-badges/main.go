@@ -7,13 +7,16 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/roman-kozin/herdr-workspace-badges/internal/hook"
+	"github.com/roman-kozin/herdr-workspace-badges/internal/popup"
 	"github.com/roman-kozin/herdr-workspace-badges/internal/setup"
 )
 
 func pluginInvocation(env func(string) string) bool {
-	for _, key := range []string{"HERDR_PLUGIN_ACTION_ID", "HERDR_PLUGIN_CONTEXT_JSON", "HERDR_PLUGIN_EVENT", "HERDR_PLUGIN_EVENT_JSON", "HERDR_PLUGIN_ID", "HERDR_PLUGIN_STATE_DIR", "HERDR_PLUGIN_CONFIG_DIR", "HERDR_PLUGIN_ROOT"} {
+	for _, key := range []string{"HERDR_PLUGIN_ACTION_ID", "HERDR_PLUGIN_ENTRYPOINT_ID", "HERDR_PLUGIN_CONTEXT_JSON", "HERDR_PLUGIN_EVENT", "HERDR_PLUGIN_EVENT_JSON", "HERDR_PLUGIN_ID", "HERDR_PLUGIN_STATE_DIR", "HERDR_PLUGIN_CONFIG_DIR", "HERDR_PLUGIN_ROOT"} {
 		if env(key) != "" {
 			return true
 		}
@@ -27,6 +30,15 @@ func run(argv []string, env func(string) string, parent int) error {
 
 func runWithConfigIO(argv []string, env func(string) string, parent int, in io.Reader, out io.Writer, tty func() bool, configOps func() (setup.Ops, error)) error {
 	switch {
+	case len(argv) == 2 && argv[1] == "change-badge":
+		return hook.ChangeBadge(context.Background(), env, parent)
+	case len(argv) == 2 && argv[1] == "badge-picker":
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU, syscall.SIGPIPE)
+		defer cancel()
+		resize := make(chan os.Signal, 1)
+		signal.Notify(resize, syscall.SIGWINCH)
+		defer signal.Stop(resize)
+		return hook.RunPicker(ctx, env, popup.NewTTY(ctx, os.Stdin, os.Stdout, resize))
 	case len(argv) == 2 && argv[1] == "reset":
 		if pluginInvocation(env) {
 			return errors.New("Reset is a manual command, not a plugin invocation")

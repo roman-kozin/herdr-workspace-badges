@@ -28,7 +28,7 @@ func popupFixture(t *testing.T) (*testAPI, PopupBinding) {
 		t.Fatal(err)
 	}
 	stat := info.Sys().(*syscall.Stat_t)
-	return a, PopupBinding{Socket: socket, Dev: uint64(stat.Dev), Inode: uint64(stat.Ino), Peer: os.Getpid(), Target: a.focus, Root: "a"}
+	return a, PopupBinding{Socket: socket, Dev: uint64(stat.Dev), Inode: uint64(stat.Ino), Peer: os.Getpid(), Target: a.focus, Root: "a", TargetRole: "linked", RootRole: "primary"}
 }
 
 func openPicker(t *testing.T, b PopupBinding) *PopupSession {

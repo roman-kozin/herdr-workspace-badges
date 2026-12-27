@@ -21,6 +21,8 @@ type PopupBinding struct {
 	Peer       int
 	Target     PopupTarget
 	Root       string
+	TargetRole string
+	RootRole   string
 }
 
 // PopupSession owns the read set shown to the user. It holds no writer lock
@@ -39,14 +41,28 @@ func (b PopupBinding) matches(s snapshot) bool {
 		return false
 	}
 	roots, _ := workspaceRoots(s)
-	return roots[t.Workspace] == b.Root && roots[b.Root] == b.Root
+	return roots[t.Workspace] == b.Root && roots[b.Root] == b.Root &&
+		popupRole(s.spaces[t.Workspace]) == b.TargetRole && popupRole(s.spaces[b.Root]) == b.RootRole
+}
+
+func popupRole(w space) string {
+	switch {
+	case w.ID == "":
+		return ""
+	case w.Tree == nil:
+		return "standalone"
+	case w.Tree.linked():
+		return "linked"
+	default:
+		return "primary"
+	}
 }
 
 // OpenPopup checks the original claims against the independent popup context,
 // the server-injected socket path and a fresh snapshot. It never learns a new peer.
 func OpenPopup(ctx context.Context, socket string, b PopupBinding, opened PopupTarget) (*PopupSession, popup.View, error) {
 	for _, id := range []string{b.Target.Workspace, b.Target.Tab, b.Target.Pane, b.Root} {
-		if len(id) == 0 || len(id) > 256 {
+		if !popupID(id) {
 			return nil, popup.View{}, errStale
 		}
 	}
