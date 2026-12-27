@@ -777,7 +777,21 @@ def cleanup(root, initial, s):
     bench.require(not os.path.lexists(root), "cleanup-removal")
 
 
+def profile_env(root):
+    env = {"PATH": "/usr/bin:/bin", "LANG": "C", "TERM": "xterm-256color", "SHELL": "/bin/sh",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ALLOW_PROTOCOL": ""}
+    for key, name in (("HOME", "h"), ("XDG_CONFIG_HOME", "c"), ("XDG_STATE_HOME", "s"),
+                      ("XDG_DATA_HOME", "d"), ("XDG_CACHE_HOME", "k"), ("XDG_RUNTIME_DIR", "r"), ("TMPDIR", "t")):
+        (root / name).mkdir(mode=0o700)
+        env[key] = str(root / name)
+    return env
+
+
 def run(herdr, go, scenario="smoke", *, pty=False):
+    if scenario == "setup":
+        import check_setup
+
+        return check_setup.run(herdr, go, pty=pty)
     deadline = time.monotonic() + 420
     stage = "preflight"
     root = None
@@ -799,16 +813,11 @@ def run(herdr, go, scenario="smoke", *, pty=False):
         root = Path(tempfile.mkdtemp(prefix="wg-", dir="/private/tmp"))
         bench.require(root.resolve(strict=True) == root and stat.S_IMODE(root.stat().st_mode) == 0o700, "private-root")
         initial = bench.identity(root.lstat())
-        env = {"PATH": "/usr/bin:/bin", "LANG": "C", "TERM": "xterm-256color", "SHELL": "/bin/sh",
-               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ALLOW_PROTOCOL": ""}
+        env = profile_env(root)
         if pty:
             env["LC_ALL"] = "C"
         if scenario == "linked":
             env.update(GIT_CEILING_DIRECTORIES=str(root), GIT_TERMINAL_PROMPT="0")
-        for key, name in (("HOME", "h"), ("XDG_CONFIG_HOME", "c"), ("XDG_STATE_HOME", "s"),
-                          ("XDG_DATA_HOME", "d"), ("XDG_CACHE_HOME", "k"), ("XDG_RUNTIME_DIR", "r"), ("TMPDIR", "t")):
-            (root / name).mkdir(mode=0o700)
-            env[key] = str(root / name)
         stage = "build"
         folder = root / "probe"
         folder.mkdir(mode=0o700)
@@ -915,11 +924,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("herdr", type=Path, help="absolute path to installed Herdr (tested baseline: 0.9.5)")
     parser.add_argument("go", type=Path, help="absolute path to local Go compiler")
-    parser.add_argument("--scenario", choices=("smoke", "startup", "linked", "burst", "refresh", "clear", "clear-cli", "clear-cycle", "doctor", "reset"), default="smoke")
-    parser.add_argument("--pty", action="store_true", help="private automated TTY for --scenario reset only")
+    parser.add_argument("--scenario", choices=("smoke", "startup", "linked", "burst", "refresh", "clear", "clear-cli", "clear-cycle", "doctor", "reset", "setup"), default="smoke")
+    parser.add_argument("--pty", action="store_true", help="private automated TTY for --scenario reset or setup")
     args = parser.parse_args()
-    if args.pty and args.scenario != "reset":
-        parser.error("--pty requires --scenario reset")
+    if args.pty and args.scenario not in ("reset", "setup"):
+        parser.error("--pty requires --scenario reset or setup")
+    if args.scenario == "setup" and not args.pty:
+        parser.error("--scenario setup requires --pty")
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, bench.interrupt)
     return run(args.herdr, args.go, args.scenario, pty=args.pty)
