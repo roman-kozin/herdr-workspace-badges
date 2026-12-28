@@ -22,6 +22,7 @@ import time
 import tomllib  # pyright: ignore[reportMissingImports] — stand requires Python 3.11+
 from contextlib import ExitStack, closing, suppress
 from pathlib import Path
+from types import SimpleNamespace
 
 import check_go_hooks as go
 import check_sessions as bench
@@ -310,7 +311,7 @@ def trial(session, binary, clients, lib, name, owner, slots, *, opener=None, wri
     print(f'PASS {name}: observed exit and A readback (not RPC attempt evidence)', flush=True)
 
 
-def exercise(a, b, binary, lib, guard, git):
+def prepare_workspaces(a, b, git):
     env = a.env
     # The fixture helper uses the native Apple Git launcher. Verify its resolved tool before use.
     developer = Path(os.fsdecode(command(['/usr/bin/xcode-select', '-p'], env, a.root, 5).strip()))
@@ -318,10 +319,21 @@ def exercise(a, b, binary, lib, guard, git):
     go.require(native_git == git, 'fixture Git differs from approved Git')
     repo, verify = git_fixture(a)
     root, _ = primary(a, repo, 'primary')
-    control, _ = primary(a, a.root, 'control')
+    cwd = a.root / 'control-cwd'
+    cwd.mkdir(mode=0o700)
+    control, _ = primary(a, cwd, 'control')
     (child, _), _ = linked(a, root, verify, 'linked')
     for label in ('primary', 'control', 'linked'):
-        primary(b, b.root, label)
+        cwd = b.root / f'{label}-cwd'
+        cwd.mkdir(mode=0o700)
+        primary(b, cwd, label)
+    return root, control, child
+
+
+def exercise(a, b, binary, lib, guard, git, progress):
+    progress.stage = 'workspace-fixture'
+    root, control, child = prepare_workspaces(a, b, git)
+    progress.stage = 'workspace-readback'
     owner = {child: root}
     slots = {root: (1, 'auto'), control: (2, 'auto')}
     av, bv = project(a), project(b)
@@ -333,6 +345,7 @@ def exercise(a, b, binary, lib, guard, git):
     report(b, assignments(bv, {root: (4, 'pinned'), control: (3, 'auto'), child: (5, 'auto')}, {}))
     baseline_b = project(b)
     focus(a, root)
+    progress.stage = 'client-admission'
     with ExitStack() as stack:
         journal = a.paths[0].with_name('herdr-server.log')
         journal_id = go.owned(a.root, journal)
@@ -356,6 +369,7 @@ def exercise(a, b, binary, lib, guard, git):
             go.require(project(b) == baseline_b, 'B readback changed')
             guard()
 
+        progress.stage = 'popup-scenarios'
         run('Action / Esc list', keys=((0, ESC),))
         run('keybind / busy / first picker Esc', opener=0, busy=True, keys=((1, ESC),))
         run('swap Esc at confirmation', keys=((0, DOWN + ENTER), (0, ESC)), prompt=SWAP)
@@ -402,7 +416,7 @@ def exercise(a, b, binary, lib, guard, git):
     print('SKIP visual verdict, duplicate final keystrokes, pre-entry races and RPC-attempt audit', flush=True)
 
 
-def run(args):
+def run(args, progress):
     go.require(sys.platform == 'darwin' and not any(k.startswith('HERDR_') for k in os.environ), 'Darwin outside Herdr required')
     lib = popup_exit.Libproc()
     tools = tuple(dict.fromkeys((args.herdr, args.go, args.git, Path(sys.executable).resolve(),
@@ -416,6 +430,7 @@ def run(args):
             raise go.StandError('stand tool access indeterminate') from exc
         go.require(executable, 'stand tool not executable')
     go.require(original.get(args.herdr) == expected_herdr, 'approved Herdr SHA mismatch')
+    progress.stage = 'private-profile'
     root = Path(tempfile.mkdtemp(prefix='wp-', dir='/private/tmp'))
     initial = bench.identity(root.lstat())
     sessions = []
@@ -435,7 +450,9 @@ def run(args):
             profiles.append((folder, env, config))
         folder, env, _ = profiles[0]
         # Let git address only the explicitly selected checkout, not two profiles or user settings.
+        progress.stage = 'checkout'
         manifest = repository(args.git, env, args.revision)
+        progress.stage = 'build'
         build = folder / 'build'
         build.mkdir(mode=0o700)
         binary = build / 'herdr-workspace-badges'
@@ -458,6 +475,7 @@ def run(args):
         print(f'checkout manifest {manifest}; production binary {tracked_inputs[binary].hex()}', flush=True)
         try:
             for label, (folder, env, _) in zip(('A', 'B'), profiles, strict=True):
+                progress.stage = 'server-a' if label == 'A' else 'server-b'
                 guard()
                 version = bench.binary_version(args.herdr, env, folder)
                 go.require(version == '0.9.5', 'expected pinned Herdr v0.9.5')
@@ -467,14 +485,17 @@ def run(args):
                 view = project(s)
                 go.require(not any(view[kind] for kind in ('workspaces', 'tabs', 'panes')), 'initial server not empty')
             a, b = sessions
+            progress.stage = 'registry'
             reg = a.root / 'c/herdr/plugins.json'
             go.require(not os.path.lexists(reg), 'private registry already exists')
             plugin = bench.result_payload(a.rpc('plugin.link', {'path': str(fixture), 'enabled': True}), 'plugin_linked', 'plugin')
             go.require(plugin['plugin_id'] == PLUGIN and plugin['manifest_path'] == str(fixture)
                        and plugin['enabled'] is True and not plugin.get('warnings'), 'private link not confirmed')
             tracked_inputs[reg] = physical(reg)
-            exercise(a, b, binary, lib, guard, args.git)
+            exercise(a, b, binary, lib, guard, args.git, progress)
         finally:
+            previous_stage = progress.stage
+            progress.stage = 'cleanup'
             # Attempt every owned server even if a different one failed cleanup.
             clean = True
             for s in reversed(sessions):
@@ -493,7 +514,9 @@ def run(args):
             finally:
                 bench.interrupted = interrupted
             go.require(clean, 'cleanup unconfirmed')
+            progress.stage = previous_stage
         bench.check_interrupt()
+        progress.stage = 'cleanup'
         verified = True
     finally:
         if verified and root.resolve(strict=True) == root and bench.identity(root.lstat()) == initial:
@@ -519,10 +542,11 @@ def main():
     signal.signal(signal.SIGALRM, bench.interrupt)
     signal.alarm(360)
     umask = os.umask(0o077)
+    progress = SimpleNamespace(stage='preflight')
     try:
-        run(args)
+        run(args, progress)
     except (bench.CheckError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
-        print(f'FAIL stand: {go.reason(exc)}', flush=True)
+        print(f'FAIL stand [{progress.stage}]: {go.reason(exc)}', flush=True)
         return 1
     finally:
         signal.alarm(0)

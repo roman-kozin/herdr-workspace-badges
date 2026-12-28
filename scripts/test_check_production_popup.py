@@ -2,7 +2,9 @@
 
 import ctypes
 import errno
+import stat
 import struct
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -71,6 +73,77 @@ class WitnessTests(unittest.TestCase):
                 queue.control.return_value = [SimpleNamespace(**(vars(NOTE) | data))]
                 with self.assertRaises(bench.CheckError):
                     witness.exited(queue, 42, 0)
+
+
+class WorkspaceFixtureTests(unittest.TestCase):
+    def test_prepare_uses_real_primary_and_linked_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            calls = []
+
+            def session(label):
+                root = base / label
+                root.mkdir(mode=0o700)
+
+                def rpc(method, params):
+                    if method == 'workspace.create':
+                        cwd = Path(params['cwd'])
+                        self.assertEqual(cwd.parent, root)
+                        self.assertTrue(cwd.is_dir())
+                        self.assertEqual(stat.S_IMODE(cwd.stat().st_mode), 0o700)
+                        self.assertTrue(params['focus'])
+                        kind = 'workspace_created'
+                    else:
+                        self.assertEqual(method, 'worktree.create')
+                        self.assertEqual(params['workspace_id'], 'A-primary')
+                        self.assertFalse(params['trust_repository'])
+                        cwd = Path(params['path'])
+                        cwd.mkdir(mode=0o700)
+                        kind = 'worktree_created'
+                    calls.append((label, method, params['label'], cwd))
+                    wid = f"{label}-{params['label']}"
+                    return {'type': kind, 'workspace': {'workspace_id': wid},
+                            'root_pane': {'workspace_id': wid, 'pane_id': f'{wid}:p1'}}
+
+                return SimpleNamespace(root=root, env={}, rpc=rpc)
+
+            a, b = session('A'), session('B')
+            repo = a.root / 'synthetic'
+            repo.mkdir(mode=0o700)
+            verify = Mock()
+            git = base / 'developer/usr/bin/git'
+            with (patch.object(stand, 'git_fixture', return_value=(repo, verify)),
+                  patch.object(stand, 'command', return_value=str(base / 'developer').encode())):
+                self.assertEqual(stand.prepare_workspaces(a, b, git), ('A-primary', 'A-control', 'A-linked'))
+            verify.assert_called_once_with(a.root / 'linked')
+            self.assertEqual(calls, [
+                ('A', 'workspace.create', 'primary', repo),
+                ('A', 'workspace.create', 'control', a.root / 'control-cwd'),
+                ('A', 'worktree.create', 'linked', a.root / 'linked'),
+                ('B', 'workspace.create', 'primary', b.root / 'primary-cwd'),
+                ('B', 'workspace.create', 'control', b.root / 'control-cwd'),
+                ('B', 'workspace.create', 'linked', b.root / 'linked-cwd'),
+            ])
+            with self.assertRaises(bench.CheckError):
+                stand.primary(a, a.root, 'must-refuse')
+
+    def test_failure_reports_stage_without_exception_details(self):
+        argv = ['stand', '--herdr', '/h', '--go', '/g', '--git', '/git', '--revision', 'a' * 40,
+                '--herdr-sha', 'b' * 64, '--approved-offline-live']
+        for stage in ('preflight', 'registry', 'workspace-fixture', 'cleanup'):
+            with self.subTest(stage=stage):
+                def fail(_args, progress, stage=stage):
+                    if stage != 'preflight':
+                        progress.stage = stage
+                    raise bench.CheckError('private exception payload')
+
+                with (patch.object(stand.sys, 'argv', argv),
+                      patch.object(stand, 'signal', Mock()),
+                      patch.object(stand.os, 'umask', return_value=0o077),
+                      patch.object(stand, 'run', side_effect=fail),
+                      patch.object(stand, 'print', create=True) as output):
+                    self.assertEqual(stand.main(), 1)
+                    output.assert_called_once_with(f'FAIL stand [{stage}]: isolation-or-api-check', flush=True)
 
 
 class TrialTests(unittest.TestCase):
