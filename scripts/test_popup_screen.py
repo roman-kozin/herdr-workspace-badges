@@ -202,7 +202,7 @@ class StopTests(unittest.TestCase):
                 child.wait.side_effect = responses
                 with (patch.object(stand, 'wait_group', side_effect=group) as wait_group,
                       self.assertRaisesRegex(stand.go.StandError, expected)):
-                    stand.stop_child(child)
+                    stand.stop_child(child, stand.Progress(), 'client-1')
                 child.terminate.assert_called_once()
                 self.assertEqual(child.kill.call_count, int(responses[0] is timeout))
                 self.assertEqual([call.kwargs['timeout'] for call in child.wait.call_args_list],

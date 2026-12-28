@@ -284,7 +284,7 @@ class CleanupTests(unittest.TestCase):
             stand.Client(session, stack, progress, 2)
             progress.stage = 'client-admission'
             raise bench.CheckError('private frame')
-        stop.assert_called_once_with(child)
+        stop.assert_called_once_with(child, progress, 'client-2')
         self.assertEqual([call.args for call in close.call_args_list], [(100,), (99,)])
         self.assertEqual(progress.primary, ('client-admission', 'isolation-or-api-check'))
         self.assertEqual(progress.cleanup, [('client-2-stop', 'io-or-wire')])
@@ -294,11 +294,11 @@ class CleanupTests(unittest.TestCase):
         progress = stand.Progress()
         guard = Mock(side_effect=stand.go.StandError('stand input SHA changed'))
         verify = Mock(side_effect=stand.go.StandError('checkout manifest changed'))
-        with (patch.object(stand.go, 'stop', side_effect=[OSError('private socket'), None]) as stop,
+        with (patch.object(stand, 'stop_server', side_effect=[OSError('private socket'), None]) as stop,
               patch.object(stand, 'stop_child', side_effect=OSError('private pid')) as fallback):
             stand.finish_servers([a, b], guard, verify, progress)
         self.assertEqual([call.args[0] for call in stop.call_args_list], [b, a])
-        fallback.assert_called_once_with(b.process)
+        fallback.assert_called_once_with(b.process, progress, 'server-b')
         guard.assert_called_once()
         verify.assert_called_once()
         self.assertEqual(progress.cleanup, [

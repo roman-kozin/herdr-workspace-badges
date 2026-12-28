@@ -26,6 +26,7 @@ from pathlib import Path
 import check_go_hooks as go
 import check_sessions as bench
 import popup_exit
+import popup_journal
 import popup_screen
 from check_clients import log_events
 from check_hooks import wait_group
@@ -118,6 +119,52 @@ class Progress:
         self.stage = 'preflight'
         self.primary = None
         self.cleanup = []
+        self.journal = None
+        self.lib = None
+        self.identities = {}
+
+    def evidence_fault(self):
+        failure = ('journal', 'cleanup evidence unavailable')
+        if failure not in self.cleanup:
+            self.cleanup.append(failure)
+
+    def note(self, role, event, outcome, identity=None):
+        if self.journal is not None:
+            try:
+                self.journal.append(role, event, outcome, identity)
+            except popup_journal.EvidenceError:
+                self.evidence_fault()
+
+    def before_input(self):
+        if self.journal is not None:
+            try:
+                self.journal.before_input()
+            except popup_journal.EvidenceError:
+                self.evidence_fault()
+        self.check_cleanup()
+
+    def direct_identity(self, role, child, *, spawn=False):
+        if self.lib is None or (not spawn and child.returncode is not None):
+            return
+        try:
+            identity = self.lib.full_identity(child.pid, os.getpid())
+            if spawn:
+                if child.pid <= 1 or identity[2:4] != (child.pid, child.pid):
+                    raise popup_exit.Unarmed('not a private session leader')
+                self.identities[role] = identity
+            outcome = 'ok' if self.identities.get(role) == identity else 'mismatch'
+        except popup_exit.Unarmed:
+            identity, outcome = None, 'unknown'
+        self.note(role, 'identity', outcome, identity)
+        if outcome != 'ok':
+            self.evidence_fault()
+
+    def seal(self, outcome):
+        if self.journal is not None and not self.journal.sealed and not self.journal.failed:
+            try:
+                self.journal.seal(outcome)
+            except popup_journal.EvidenceError:
+                self.evidence_fault()
 
     def record(self, exc):
         if self.primary is None and not isinstance(exc, CleanupFailed):
@@ -147,30 +194,71 @@ class Progress:
             raise CleanupFailed()
 
 
-def stop_child(child):
+def observed(progress, role, event, operation, *args, **kwargs):
+    identity = progress.identities.get(role)
+    try:
+        operation(*args, **kwargs)
+    except subprocess.TimeoutExpired:
+        progress.note(role, event, 'timeout', identity)
+        raise
+    except Exception:
+        progress.note(role, event, 'error', identity)
+        raise
+    progress.note(role, event, 'ok', identity)
+
+
+def observe_group(progress, role, child, seconds):
+    identity = progress.identities.get(role)
+    try:
+        wait_group(child.pid, seconds=seconds)
+    except Exception as exc:
+        outcome = 'present' if str(exc) == 'cleanup: process group still present' else 'unknown'
+        progress.note(role, 'group', outcome, identity)
+        raise
+    progress.note(role, 'group', 'absent', identity)
+
+
+def stop_child(child, progress, role):
     term_timed_out = False
     if child.poll() is None:
-        child.terminate()
+        progress.direct_identity(role, child)
+        observed(progress, role, 'term', child.terminate)
         try:
-            child.wait(timeout=2)
+            observed(progress, role, 'wait', child.wait, timeout=2)
         except subprocess.TimeoutExpired:
-            child.kill()
+            progress.direct_identity(role, child)
+            observed(progress, role, 'kill', child.kill)
             try:
-                child.wait(timeout=3)
+                observed(progress, role, 'wait', child.wait, timeout=3)
             except subprocess.TimeoutExpired as exc:
                 raise go.StandError('TERM timeout; KILL timeout') from exc
             term_timed_out = True
     suffix = ' after TERM timeout and KILL' if term_timed_out else ''
     try:
-        child.wait(timeout=0)
+        observed(progress, role, 'reap', child.wait, timeout=0)
     except subprocess.TimeoutExpired as exc:
         raise go.StandError('reap timeout' + suffix) from exc
     try:
-        wait_group(child.pid, seconds=3)
+        observe_group(progress, role, child, 3)
     except bench.CheckError as exc:
         if str(exc) != 'cleanup: process group still present':
             raise
         raise go.StandError('process group timeout' + suffix) from exc
+
+
+def stop_server(s, progress, role):
+    child = s.process
+    if child.poll() is None:
+        def request():
+            if s.sockets is None:
+                s.sockets = s.socket_identities()
+            go.require(s.rpc('server.stop')['type'] == 'ok', 'cleanup-stop')
+
+        observed(progress, role, 'stop', request)
+        observed(progress, role, 'wait', child.wait, timeout=5)
+    progress.note(role, 'reap', 'ok', progress.identities.get(role))
+    observe_group(progress, role, child, 6)
+    go.require(child.returncode == 0 and not any(os.path.lexists(p) for p in s.paths), 'cleanup-exit')
 
 
 class Client:
@@ -187,11 +275,13 @@ class Client:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', popup_screen.ROWS, popup_screen.COLS, 0, 0))
             # This CLI never starts threads; only its new client gets a controlling terminal.
             go.require(threading.active_count() == 1, 'client launch requires single-threaded stand')
+            role = f'client-{index}'
             self.process = subprocess.Popen([session.binary, '--session', session.name, 'client'],
                                             cwd=session.root, env=session.env, stdin=slave, stdout=slave,
                                             stderr=slave, start_new_session=True,
                                             preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))  # noqa: PLW1509
-            stack.callback(progress.close, f'client-{index}-stop', stop_child, self.process)
+            stack.callback(progress.close, f'{role}-stop', stop_child, self.process, progress, role)
+            progress.direct_identity(role, self.process, spawn=True)
         progress.check_cleanup()
         self.screen = popup_screen.Screen()
 
@@ -347,34 +437,60 @@ def trial(session, binary, clients, lib, name, owner, slots, *, progress, root, 
     with ExitStack() as witness, progress.capture():
         queue = select.kqueue()
         witness.callback(progress.close, 'picker-kqueue', queue.close)
+        identity = []
+        pid = None
+        note_seen = False
+
+        def exited(timeout):
+            nonlocal note_seen
+            if pid is not None and not note_seen:
+                note_seen = popup_exit.exited(queue, pid, timeout)
+            return note_seen
+
+        def final_sample():
+            try:
+                exited(0)
+            finally:
+                progress.note('picker', 'exit', 'note' if note_seen else 'unknown',
+                              identity[0] if pid is not None and identity else None)
+                if not note_seen:
+                    session.retain_profile = True
+
+        if progress.journal is not None:
+            witness.callback(progress.close, 'picker-witness', final_sample)
         try:
             progress.stage = 'popup-action'
+            progress.before_input()
             action(session, binary, None if opener is None else clients[opener])
             progress.stage = 'popup-arming'
-            identity = []
 
             def arming_identity():
                 identity[:] = lib.identities(session.process, binary)
                 return list(identity)
 
             pid = popup_exit.arm(arming_identity, queue)
+            progress.note('picker', 'arm', 'ok', identity[0] if identity else None)
+            progress.check_cleanup()
         except popup_exit.Unarmed:
+            progress.note('picker', 'arm', 'unknown')
             # No key is sent to an unverified picker. An unarmed exit is not cleanup evidence.
             print(f'SKIP {name}: picker witness could not be armed', flush=True)
             session.retain_profile = True
             raise go.StandError('picker witness could not be armed') from None
         except BaseException:
+            if pid is None:
+                progress.note('picker', 'arm', 'unknown')
             session.retain_profile = True
             raise
         def live():
-            if popup_exit.exited(queue, pid, 0):
+            if exited(0):
                 raise PickerExited('picker NOTE_EXIT observed before input')
             try:
                 current = lib.identities(session.process, binary)
             except popup_exit.Unarmed:
                 current = []
             if len(identity) != 1 or identity[0][0] != pid or current != identity:
-                if popup_exit.exited(queue, pid, 0):
+                if exited(0):
                     raise PickerExited('picker NOTE_EXIT observed before input')
                 raise go.StandError('picker identity unconfirmed without NOTE_EXIT')
 
@@ -386,6 +502,7 @@ def trial(session, binary, clients, lib, name, owner, slots, *, progress, root, 
             if busy:
                 observe((writer,))
                 progress.stage = 'popup-action-busy'
+                progress.before_input()
                 action(session, binary, busy=True)
             transition = None
             if disturb:
@@ -400,7 +517,7 @@ def trial(session, binary, clients, lib, name, owner, slots, *, progress, root, 
                     if isinstance(exc, MenuUnknown):
                         live()
                         session.rpc('popup.close')
-                        go.require(popup_exit.exited(queue, pid, 8), 'missing picker NOTE_EXIT after close')
+                        go.require(exited(8), 'missing picker NOTE_EXIT after close')
                     progress.stage = 'popup-readback'
                     go.require(project(session) == original, 'metadata changed after target perturbation')
                     print(f'SKIP {name}: fresh original picker not available after drift', flush=True)
@@ -411,9 +528,10 @@ def trial(session, binary, clients, lib, name, owner, slots, *, progress, root, 
                 recipients = (0, 1) if mixed and index == 3 else (sender,)
                 transition = observe(recipients, mode, transition=transition, typed=typed)
                 progress.stage = 'popup-input'
+                progress.before_input()
                 clients[sender].send(data)
             progress.stage = 'popup-exit'
-            go.require(popup_exit.exited(queue, pid, 8), 'missing picker NOTE_EXIT')
+            go.require(exited(8), 'missing picker NOTE_EXIT')
         except BaseException:
             session.retain_profile = True
             raise
@@ -541,10 +659,10 @@ def finish_servers(sessions, guard, verify_checkout, progress):
     for s in reversed(sessions):
         tag = 'server-a' if s.label == 'A' else 'server-b'
         try:
-            go.stop(s)
+            stop_server(s, progress, tag)
         except Exception as exc:  # noqa: BLE001 — continue with the other owned server.
             progress.cleanup.append((f'{tag}-stop', go.reason(exc)))
-            progress.close(f'{tag}-fallback', stop_child, s.process)
+            progress.close(f'{tag}-fallback', stop_child, s.process, progress, tag)
         if getattr(s, 'retain_profile', False):
             progress.cleanup.append((f'{tag}-picker', 'picker exit unconfirmed'))
     progress.close('input-postcheck', guard)
@@ -566,6 +684,10 @@ def remove_profile(root, initial):
 
 def finish_profile(root, initial, progress):
     progress.close('cleanup-interrupt', bench.check_interrupt)
+    progress.seal('error' if progress.cleanup else 'ok')
+    if progress.journal is not None:
+        progress.close('journal-close', progress.journal.close)
+        progress.close('cleanup-interrupt', bench.check_interrupt)
     progress.check_cleanup()
     progress.close('profile-removal', remove_profile, root, initial)
     progress.check_cleanup()
@@ -591,7 +713,13 @@ def run(args, progress):
     removed = False
     try:
         initial = bench.identity(root.lstat())
-        go.require(root.resolve(strict=True) == root and stat.S_IMODE(root.stat().st_mode) == 0o700, 'private root')
+        progress.stage = 'journal'
+        try:
+            progress.journal = popup_journal.Journal(root, initial)
+        except (OSError, popup_journal.EvidenceError):
+            progress.evidence_fault()
+            raise CleanupFailed() from None
+        progress.lib = lib
         profiles = []
         for label in ('A', 'B'):
             folder = root / label
@@ -639,6 +767,8 @@ def run(args, progress):
                 go.require(version == '0.9.5', 'expected pinned Herdr v0.9.5')
                 s = bench.Session(args.herdr, folder, env, label, version)
                 sessions.append(s)
+                progress.direct_identity(f'server-{label.lower()}', s.process, spawn=True)
+                progress.check_cleanup()
                 s.ready()
                 view = project(s)
                 go.require(not any(view[kind] for kind in ('workspaces', 'tabs', 'panes')), 'initial server not empty')
@@ -659,6 +789,9 @@ def run(args, progress):
         finish_profile(root, initial, progress)
         removed = True
     finally:
+        if progress.journal is not None and not removed:
+            progress.seal('error')
+            progress.close('journal-close', progress.journal.close)
         if not removed:
             print(f'Private profile retained if present: {root}', flush=True)
 
