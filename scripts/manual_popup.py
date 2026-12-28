@@ -1,0 +1,230 @@
+"""One private Herdr TUI for manual Change Badge UX; no automated verdict."""
+
+import argparse
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import check_go_hooks as hooks
+import check_production_popup as popup
+import check_sessions as bench
+from check_worktrees import linked, primary
+from preview_badges import CONTRAST, attach, git_fixture
+
+GO = Path('/opt/homebrew/Cellar/go/1.26.1/libexec/bin/go')
+GO_SHA = '46a15c0bf6c9bfb4a4c8e8acd32790daafbf4384113700d878aac11b51d6fc4a'
+HERDR_SHA = 'fb77c2232a05a8035421382c894392f4174e4e38a18e48af3dd0290157c3a7e2'
+GIT = Path('/usr/bin/git')
+XCODE = Path('/usr/bin/xcode-select')
+
+
+def config_text():
+    markers = ', '.join(f'{{ token = "$wsb_{i:02}", fg = "{color}" }}'
+                        for i, color in enumerate(CONTRAST, 1))
+    return popup.CONFIG + f'''
+[ui.sidebar.spaces]
+rows = [["state_icon", {markers}, "workspace"], ["branch", "git_status"]]
+[ui.sidebar.agents]
+rows = [["state_icon", {markers}, "machine", "workspace", "tab"], ["agent"]]
+'''
+
+
+def manifest_text(fixture, binary):
+    argv = json.dumps([str(binary)])
+    return (popup.fixture_text(fixture, binary)
+            + ''.join(f'\n[[events]]\non = "{event}"\ncommand = {argv}\n'
+                      for event in (*hooks.CREATE, 'worktree.created'))
+            + '\n[[actions]]\nid = "refresh"\ntitle = "Refresh"\n'
+            + f'command = {json.dumps([str(binary), "refresh"])}\n')
+
+
+def build(root, env, tracked):
+    folder = root / 'build'
+    folder.mkdir(mode=0o700)
+    goenv = dict(env, GOENV='off', GOWORK='off', GOTOOLCHAIN='local', GOPROXY='off', GOSUMDB='off',
+                 GOVCS='*:off', GOTELEMETRY='off', GOFLAGS='-mod=vendor', CGO_ENABLED='0',
+                 GOCACHE=str(folder / 'cache'), GOPATH=str(folder / 'path'), GOMODCACHE=str(folder / 'mod'))
+
+    def go(*args, seconds=5):
+        return popup.command([GO, *args], goenv, popup.PROJECT, seconds).strip()
+
+    bench.require(go('version').split()[2:3] == [b'go1.26.1'], 'unexpected Go version')
+    telemetry = Path(os.fsdecode(go('env', 'GOTELEMETRYDIR')))
+    bench.require(telemetry.is_absolute() and telemetry.resolve() == telemetry and telemetry.is_relative_to(root),
+                  'Go telemetry directory not private')
+    go('telemetry', 'off')
+    bench.require(go('telemetry') == b'off', 'Go telemetry not off')
+    tools = Path(os.fsdecode(go('env', 'GOTOOLDIR')))
+    bench.require(tools.is_relative_to(GO.parent.parent), 'Go tool directory not pinned')
+    for name in ('asm', 'compile', 'link'):
+        path = tools / name
+        tracked[path] = popup.physical(path)
+    binary = folder / 'herdr-workspace-badges'
+    go('build', '-trimpath', '-buildvcs=false', '-o', binary, './cmd/herdr-workspace-badges', seconds=120)
+    tracked[binary] = popup.physical(binary)
+    return binary
+
+
+def ready_marker(session, workspace, pane, slot, *, linked_to=None):
+    def markers(row):
+        return {key: value for key, value in (row['tokens'] or {}).items() if key.startswith('wsb_')}
+
+    def ready():
+        view = popup.project(session)
+        space = markers(view['workspaces'][workspace])
+        parent = space if linked_to is None else markers(view['workspaces'][linked_to])
+        marker = {f'wsb_{slot:02d}': '■'}
+        target = view['panes'][pane]
+        return (parent == (marker | {'wsb_state': f'{slot}:auto'}) and (linked_to is None or not space)
+                and target['workspace_id'] == workspace and markers(target) == marker)
+
+    popup.bounded(ready, 12, 'fixture hook markers not ready')
+
+
+def seed(session):
+    repo, verify = git_fixture(session)
+    atlas, pane = primary(session, repo, 'Atlas')
+    ready_marker(session, atlas, pane, 1)
+    control = session.root / 'control'
+    control.mkdir(mode=0o700)
+    boreal, pane = primary(session, control, 'Boreal')
+    ready_marker(session, boreal, pane, 2)
+    (child, pane), _ = linked(session, atlas, verify, 'Atlas-linked')
+    ready_marker(session, child, pane, 1, linked_to=atlas)
+    workspaces = popup.project(session)['workspaces']
+    parent, member = (workspaces[wid]['worktree'] for wid in (atlas, child))
+    bench.require(set(workspaces) == {atlas, boreal, child}
+                  and parent['is_linked_worktree'] is False and member['is_linked_worktree'] is True
+                  and parent['repo_key'] and parent['repo_key'] == member['repo_key'], 'fixture ownership not confirmed')
+    popup.focus(session, atlas)
+
+
+def run(herdr, revision):
+    progress = popup.Progress()
+    root = Path(tempfile.mkdtemp(prefix='wm-', dir='/private/tmp'))
+    session = None
+    postcheck = None
+    tracked = {}
+    try:
+        progress.stage = 'private-root'
+        info = root.lstat()
+        bench.require(root.resolve(strict=True) == root and stat.S_ISDIR(info.st_mode)
+                      and stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == os.geteuid(), 'invalid private root')
+        initial = bench.identity(info)
+        env = hooks.profile_env(root)
+        env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_CEILING_DIRECTORIES=str(root), LC_ALL='C')
+        progress.stage = 'inputs'
+        for tool in (herdr, GO, GIT, XCODE, Path(sys.executable).resolve(), Path('/bin/sh')):
+            tracked[tool] = popup.physical(tool)
+        bench.require(tracked[herdr].hex() == HERDR_SHA and tracked[GO].hex() == GO_SHA, 'pinned tool SHA mismatch')
+        developer = Path(os.fsdecode(popup.command([XCODE, '-p'], env, root, 5).strip()))
+        native_git = developer / 'usr/bin/git'
+        tracked[native_git] = popup.physical(native_git)
+        checkout = popup.repository(native_git, env, revision)
+        def guard():
+            bench.require(root.resolve(strict=True) == root and bench.identity(root.lstat()) == initial,
+                          'private root changed')
+            bench.require(all(popup.physical(path) == digest for path, digest in tracked.items()), 'stand input SHA changed')
+
+        def verify():
+            guard()
+            bench.require(popup.repository(native_git, env, revision) == checkout, 'checkout manifest changed')
+
+        postcheck = verify
+        progress.stage = 'build'
+        binary = build(root, env, tracked)
+        config = root / 'c/herdr/config.toml'
+        config.parent.mkdir(mode=0o700)
+        config.write_text(config_text(), encoding='ascii')
+        env['HERDR_CONFIG_PATH'] = str(config)
+        manifest = binary.with_name('herdr-plugin.toml')
+        with manifest.open('x', encoding='ascii') as stream:
+            stream.write(manifest_text(popup.MANIFEST.read_text(encoding='ascii'), binary))
+        for path in (config, manifest):
+            tracked[path] = popup.physical(path)
+
+        verify()
+        print(f'checkout manifest {checkout}; production binary {tracked[binary].hex()}', flush=True)
+        progress.stage = 'server'
+        bench.require(bench.binary_version(herdr, env, root) == '0.9.5', 'expected Herdr 0.9.5')
+        session = bench.Session(herdr, root, env, 'M', '0.9.5')
+        session.ready()
+        progress.stage = 'registration'
+        view = popup.project(session)
+        bench.require(not any(view[kind] for kind in ('workspaces', 'tabs', 'panes')), 'initial server not empty')
+        registry = root / 'c/herdr/plugins.json'
+        bench.require(not os.path.lexists(registry), 'private registry already exists')
+        entry = bench.result_payload(session.rpc('plugin.link', {'path': str(manifest), 'enabled': True}),
+                                     'plugin_linked', 'plugin')
+        bench.require(entry['plugin_id'] == popup.PLUGIN and entry['manifest_path'] == str(manifest)
+                      and entry['enabled'] is True and not entry.get('warnings'), 'private link not confirmed')
+        tracked[registry] = popup.physical(registry)
+        progress.stage = 'workspaces'
+        seed(session)
+        progress.stage = 'attach'
+        guard()
+        session.check_ping()
+        print('Change Badge: Ctrl+B, then F12. Cancel popup: Esc. Detach: Ctrl+B, then q.\n'
+              'Only fixture workspaces: no personal commands or secrets. No automatic UX verdict.', flush=True)
+        attach(session)
+    except Exception as exc:  # noqa: BLE001 — classify without exposing private data.
+        progress.record(exc)
+    finally:
+        if session is not None:
+            try:
+                hooks.stop(session)
+            except Exception as exc:  # noqa: BLE001 — preserve failure and still check inputs.
+                progress.cleanup.append(('server-stop', hooks.reason(exc)))
+                progress.close('server-fallback', popup.stop_child, session.process, progress, 'server-a')
+        interrupted, bench.interrupted = bench.interrupted, None
+        try:
+            if postcheck is not None:
+                progress.close('postcheck', postcheck)
+        finally:
+            bench.interrupted = interrupted
+            print(f'Private profile retained (do not reuse): {root}', flush=True)
+        progress.close('interrupt', bench.check_interrupt)
+    if progress.primary:
+        stage, reason = progress.primary
+        print(f'FAIL manual [{stage}]: {reason}', flush=True)
+    for stage, reason in progress.cleanup:
+        print(f'FAIL cleanup [{stage}]: {reason}', flush=True)
+    if progress.primary or progress.cleanup:
+        print('Stop; do not retry. If your terminal is broken after a crash, use stty sane.', flush=True)
+        return 1
+    print('Detached; scoped cleanup verified. Report manual observations, not live automation PASS.', flush=True)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--herdr', type=Path, required=True, help='physical absolute pinned Herdr executable')
+    parser.add_argument('--revision', required=True, help='separately approved clean checkout HEAD')
+    parser.add_argument('--approved-offline-live', action='store_true', help='attest live approval and external network sandbox')
+    args = parser.parse_args()
+    if not (args.approved_offline_live and re.fullmatch('[0-9a-f]{40}', args.revision)):
+        parser.error('requires separate live approval, network sandbox and exact revision')
+    if (sys.platform != 'darwin' or os.environ.get('TERM_PROGRAM') != 'ghostty'
+            or not all(os.isatty(fd) for fd in (0, 1, 2)) or any(k.startswith('HERDR_') for k in os.environ)):
+        parser.error('use an ordinary Ghostty TTY on Darwin outside Herdr')
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, bench.interrupt)
+    old = os.umask(0o077)
+    try:
+        try:
+            return run(args.herdr, args.revision)
+        except (OSError, subprocess.SubprocessError):
+            print('FAIL manual: preflight or IO error; stop, do not retry.', flush=True)
+            return 1
+    finally:
+        os.umask(old)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
