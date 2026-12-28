@@ -41,6 +41,7 @@ func TestPopupMetadataRPCAttempts(t *testing.T) {
 		{"Esc reset confirmation", reset, []string{end, down, down, "\r", "\x1b"}, false, false, false},
 		{"decline swap", swap, []string{home, right, "\r", "n"}, false, false, false},
 		{"decline reset", reset, []string{end, down, down, "\r", "R", "\r"}, false, false, false},
+		{"invalid reset", reset, []string{end, down, down, "\r", "R", "x"}, false, false, false},
 		{"busy Action", "", nil, true, false, false},
 		{"positive Pin", "Blue square · Available", []string{home, "\r"}, false, true, false},
 	} {

@@ -320,6 +320,7 @@ func (m menu) grid(cursor, action, width int) []string {
 		}
 		lines = append(lines, strings.TrimRight(line.String(), " "))
 	}
+	statusAt := len(lines)
 	if action < 0 {
 		r := m.rows[cursor]
 		detail := describe(r.change.Slot) + " · " + r.status
@@ -339,20 +340,37 @@ func (m menu) grid(cursor, action, width int) []string {
 		lines = append(lines, m.actions[action].detail)
 	}
 	for i, a := range m.actions {
-		prefix := "  - "
+		prefix := "    "
 		if i == action {
 			prefix = "  > "
 		}
-		label := prefix + a.label
+		label := prefix + "[ " + a.label + " ]"
 		if a.change.Action == 0 {
 			label += " (disabled)"
 		}
 		lines = append(lines, label)
 	}
+	// Leave room for the two header rows and footer within 11 visible lines.
+	if len(lines) < 8 {
+		lines = slices.Insert(lines, statusAt, "")
+	}
 	return append(lines, "↑↓←→ Move   Enter Select   Esc Close")
 }
 
+func (m menu) swapPrompt(cursor, width int) []string {
+	r := m.rows[cursor]
+	const ownerPrefix = "Other: "
+	owner := ownerPrefix + m.name(r.owner, width-1-cells(ownerPrefix))
+	if cells(owner) >= width {
+		owner = m.name(r.owner, width-1)
+	}
+	return []string{"Swap with another automatic assignment?", owner, "",
+		"Current: " + m.current, "Requested: " + describe(r.change.Slot),
+		"You get the requested badge (Pinned).", "Other gets your current badge (Auto).", "",
+		"y confirms; n, Enter or Esc cancels."}
+}
+
 func (m menu) resetPrompt() []string {
-	return []string{"Reset all badges in this session?", fmt.Sprintf("Roots: %d / Pins: %d", m.roots, m.pins),
-		"All pins in this session will be removed.", "Type RESET, then Enter. Esc cancels."}
+	return []string{"Reset all badges in this session?", fmt.Sprintf("Roots: %d / Pins: %d", m.roots, m.pins), "",
+		"All pins in this session will be removed.", "", "Type RESET, then Enter. Esc cancels."}
 }

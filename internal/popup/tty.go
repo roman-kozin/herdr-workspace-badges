@@ -59,11 +59,7 @@ func Choose(t Terminal, v View) (choice badges.Change, err error) {
 			"Shared tab: other viewers can also confirm"}
 		switch pending.Action {
 		case badges.Swap:
-			r := m.rows[cursor]
-			other := "Swap with "
-			lines = append(lines, "Swap with another automatic assignment?",
-				other+m.name(r.owner, cols-1-cells(other)), describe(r.change.Slot)+" · Swap",
-				"Your old slot goes to the other owner.", "Press y to confirm; Enter or Esc cancels.")
+			lines = append(lines, m.swapPrompt(cursor, cols)...)
 		case badges.Reset:
 			lines = append(lines, m.resetPrompt()...)
 			lines = append(lines, "> "+typed)

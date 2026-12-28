@@ -73,11 +73,11 @@ func TestGridFrame(t *testing.T) {
 	sgr := regexp.MustCompile(`\x1b\[38;2;[0-9]+;[0-9]+;[0-9]+m([■▲◆▮]|[0-9]+)\x1b\[0m`)
 	body := strings.TrimPrefix(f.output.String(), "\x1b[H\x1b[2J")
 	lines := strings.Split(body, "\r\n")
-	if len(lines) != 10 || strings.Count(body, "Atlas") != 1 || !strings.Contains(lines[0], "Pinned") {
+	if len(lines) != 11 || strings.Count(body, "Atlas") != 1 || !strings.Contains(lines[0], "Pinned") {
 		t.Fatalf("bad page: %q", lines)
 	}
-	if lines[1] != "Shared tab: other viewers can also confirm" || lines[9] != "↑↓←→ Move   Enter Select   Esc Close" ||
-		lines[7] != "  - Unpin current badge" || lines[8] != "  - Reset session badges…" {
+	if lines[1] != "Shared tab: other viewers can also confirm" || lines[10] != "↑↓←→ Move   Enter Select   Esc Close" ||
+		lines[8] != "    [ Unpin current badge ]" || lines[9] != "    [ Reset session badges… ]" {
 		t.Fatalf("bad help or action rows: %q", lines)
 	}
 	for i, line := range lines[2:6] {
@@ -93,7 +93,7 @@ func TestGridFrame(t *testing.T) {
 	}
 	plain := sgr.ReplaceAllString(body, "$1")
 	if strings.ContainsRune(plain, '\x1b') || !strings.Contains(plain, "[■]") ||
-		lines[6] != "Pink square · Current" || strings.Count(plain, "[") != 1 {
+		lines[6] != "" || lines[7] != "Pink square · Current" || strings.Count(plain, "[■]") != 1 {
 		t.Fatalf("bad selection or escape: %q", plain)
 	}
 	t.Log("\n" + strings.ReplaceAll(plain, "\r\n", "\n"))
@@ -197,8 +197,8 @@ func TestActionHelpAtMinimumSize(t *testing.T) {
 	if got, err := Choose(f, v); err != nil || got != (badges.Change{}) || f.restored != 1 || len(f.keys) != 0 {
 		t.Fatalf("got %+v (%v): %q", got, err, f.output.String())
 	}
-	for _, text := range []string{"  > Unpin current badge (disabled)", "Already automatic; nothing to unpin",
-		"  > Reset session badges…", "Reassign all; remove all pins", "Reset all badges in this session?",
+	for _, text := range []string{"  > [ Unpin current badge ] (disabled)", "Already automatic; nothing to unpin",
+		"  > [ Reset session badges… ]", "Reassign all; remove all pins", "Reset all badges in this session?",
 		"Roots: 4 / Pins: 2", "All pins in this session will be removed.", "Type RESET, then Enter. Esc cancels."} {
 		if !strings.Contains(f.output.String(), text) {
 			t.Errorf("missing %q", text)
@@ -208,6 +208,48 @@ func TestActionHelpAtMinimumSize(t *testing.T) {
 		if lines := strings.Split(image, "\r\n"); len(lines) > 11 {
 			t.Fatalf("too many rows: %q", lines)
 		}
+	}
+}
+
+func TestSwapGroupsAtMinimumSize(t *testing.T) {
+	v := fixture()
+	owner := strings.Repeat("B", 51)
+	v.Snapshot.Workspaces[owner] = v.Snapshot.Workspaces["other"]
+	delete(v.Snapshot.Workspaces, "other")
+	v.Labels = map[string]string{owner: "unsafe\x1b[2J"}
+	f := &fakeTTY{width: 52, height: 12, keys: []string{"\x1b[H", "\x1b[C", "\r", "n"}}
+	if got, err := Choose(f, v); err != nil || got != (badges.Change{}) || f.restored != 1 {
+		t.Fatalf("got %+v (%v): %q", got, err, f.output.String())
+	}
+	frames := strings.Split(f.output.String(), "\x1b[H\x1b[2J")
+	for _, image := range frames[1:] {
+		if len(strings.Split(image, "\r\n")) != 11 {
+			t.Fatalf("wrong row budget: %q", image)
+		}
+	}
+	want := strings.Join([]string{"Shared tab: other viewers can also confirm", "Swap with another automatic assignment?", owner, "",
+		"Current: " + colored(6) + " Pinned", "Requested: Green square", "You get the requested badge (Pinned).",
+		"Other gets your current badge (Auto).", "", "y confirms; n, Enter or Esc cancels."}, "\r\n")
+	if !strings.HasSuffix(frames[len(frames)-1], want) || strings.Contains(f.output.String(), "unsafe") {
+		t.Fatalf("bad prompt or unsafe owner: %q", frames[len(frames)-1])
+	}
+}
+
+func TestResetLargeCounts(t *testing.T) {
+	v := fixture()
+	for i := range 1000 {
+		v.Snapshot.Workspaces[strconv.Itoa(i)] = badges.Workspace{State: badges.AssignedRoot,
+			Assignment: badges.Assignment{Slot: i + 100, Mode: badges.Pinned}}
+	}
+	v.Snapshot.Workspaces["linked"] = badges.Workspace{State: badges.NonRoot}
+	v.Snapshot.Workspaces["new"] = badges.Workspace{State: badges.NewRoot}
+	f := &fakeTTY{width: 52, height: 12, keys: []string{"\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\r", "R", "x"}}
+	if got, err := Choose(f, v); err != nil || got != (badges.Change{}) || f.restored != 1 {
+		t.Fatalf("got %+v (%v)", got, err)
+	}
+	want := "Reset all badges in this session?\r\nRoots: 1005 / Pins: 1002\r\n\r\nAll pins in this session will be removed.\r\n\r\nType RESET, then Enter. Esc cancels.\r\n> R"
+	if !strings.HasSuffix(f.output.String(), want) {
+		t.Fatal("missing grouped Reset prompt with initial counts")
 	}
 }
 
@@ -286,6 +328,9 @@ func TestChoices(t *testing.T) {
 			}
 			if !strings.Contains(f.output.String(), "Shared tab: other viewers can also confirm") || strings.Contains(f.output.String(), "opaque") {
 				t.Fatal("warning missing or opaque session leaked")
+			}
+			if got.Action == badges.Unpin && !strings.Contains(f.output.String(), "Keep badge; return to automatic\r\n  > [ Unpin current badge ]") {
+				t.Fatal("missing enabled Unpin focus and help")
 			}
 			if got.Action == badges.Reset && !strings.Contains(f.output.String(), "Roots: 4 / Pins: 2") {
 				t.Fatal("missing Reset counts")
