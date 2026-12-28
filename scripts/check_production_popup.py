@@ -20,9 +20,8 @@ import termios
 import threading
 import time
 import tomllib  # pyright: ignore[reportMissingImports] — stand requires Python 3.11+
-from contextlib import ExitStack, closing, suppress
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 
 import check_go_hooks as go
 import check_sessions as bench
@@ -111,6 +110,44 @@ def bounded(predicate, seconds, failure):
     raise go.StandError(failure)
 
 
+class CleanupFailed(Exception):
+    """Stop the run without inventing a primary failure."""
+
+
+class Progress:
+    def __init__(self):
+        self.stage = 'preflight'
+        self.primary = None
+        self.cleanup = []
+
+    def record(self, exc):
+        if self.primary is None and not isinstance(exc, CleanupFailed):
+            self.primary = (self.stage, go.reason(exc))
+
+    @contextmanager
+    def capture(self):
+        try:
+            yield
+        except Exception as exc:
+            self.record(exc)
+            raise
+
+    @contextmanager
+    def teardown(self, stage):
+        try:
+            yield
+        except Exception as exc:  # noqa: BLE001 — preserve the primary failure and continue cleanup.
+            self.cleanup.append((stage, go.reason(exc)))
+
+    def close(self, stage, fn, *args):
+        with self.teardown(stage):
+            fn(*args)
+
+    def check_cleanup(self):
+        if self.cleanup:
+            raise CleanupFailed()
+
+
 def stop_child(child):
     if child.poll() is None:
         child.terminate()
@@ -124,14 +161,15 @@ def stop_child(child):
 
 
 class Client:
-    def __init__(self, session, stack):
+    def __init__(self, session, stack, progress, index):
         go.require(session.socket_identities() == session.sockets, 'client endpoint drift')
         with socket.socket(socket.AF_UNIX) as probe:
             session.connect(probe, session.paths[1])
         master, slave = os.openpty()
         self.fd = master
-        stack.callback(os.close, master)
-        try:
+        stack.callback(progress.close, f'client-{index}-master', os.close, master)
+        with ExitStack() as slave_stack, progress.capture():
+            slave_stack.callback(progress.close, f'client-{index}-slave', os.close, slave)
             os.set_blocking(master, False)
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 38, 132, 0, 0))
             # This CLI never starts threads; only its new client gets a controlling terminal.
@@ -140,9 +178,8 @@ class Client:
                                             cwd=session.root, env=session.env, stdin=slave, stdout=slave,
                                             stderr=slave, start_new_session=True,
                                             preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))  # noqa: PLW1509
-            stack.callback(stop_child, self.process)
-        finally:
-            os.close(slave)
+            stack.callback(progress.close, f'client-{index}-stop', stop_child, self.process)
+        progress.check_cleanup()
         self.screen = b''
 
     def drain(self):
@@ -252,58 +289,76 @@ def wait_prompt(clients, client, prompt):
     bounded(visible, 5, 'expected picker prompt not observed')
 
 
-def trial(session, binary, clients, lib, name, owner, slots, *, opener=None, writer=0, keys=(),
+def trial(session, binary, clients, lib, name, owner, slots, *, progress, opener=None, writer=0, keys=(),
           prompt=None, change=None, busy=False, disturb=None):
+    progress.stage = 'popup-before'
     original = project(session)
     for c in clients:
         c.drain()
         c.screen = b''
-    with closing(select.kqueue()) as queue:
+    progress.stage = 'popup-arming'
+    with ExitStack() as witness, progress.capture():
+        queue = select.kqueue()
+        witness.callback(progress.close, 'picker-kqueue', queue.close)
         try:
+            progress.stage = 'popup-action'
             action(session, binary, None if opener is None else clients[opener])
+            progress.stage = 'popup-arming'
             pid = popup_exit.arm(lambda: lib.identities(session.process, binary), queue)
         except popup_exit.Unarmed:
             # No key is sent to an unverified picker. An unarmed exit is not cleanup evidence.
             print(f'SKIP {name}: picker witness could not be armed', flush=True)
             session.retain_profile = True
-            raise go.StandError('picker cleanup unconfirmed') from None
+            raise go.StandError('picker witness could not be armed') from None
         except BaseException:
             session.retain_profile = True
             raise
         try:
+            progress.stage = 'popup-menu'
             c = clients[writer]
             wait_prompt(clients, c, MENU)
             go.require(not popup_exit.exited(queue, pid, 0), 'picker exited before input')
             if busy:
+                progress.stage = 'popup-action-busy'
                 action(session, binary, busy=True)
                 go.require(not popup_exit.exited(queue, pid, 0), 'busy Action displaced the first picker')
             if disturb:
+                progress.stage = 'popup-disturb'
                 original = disturb(original)
                 if popup_exit.exited(queue, pid, 0):
+                    progress.stage = 'popup-readback'
                     go.require(project(session) == original, 'metadata changed after target perturbation')
                     print(f'SKIP {name}: Herdr closed picker before confirmation', flush=True)
                     return
                 c.drain()
                 c.screen = b''
+                progress.stage = 'popup-menu'
                 try:
                     wait_prompt(clients, c, MENU)
                 except go.StandError:
+                    progress.stage = 'popup-exit'
                     if not popup_exit.exited(queue, pid, 0):
                         session.rpc('popup.close')
                         go.require(popup_exit.exited(queue, pid, 8), 'missing picker NOTE_EXIT after close')
+                    progress.stage = 'popup-readback'
                     go.require(project(session) == original, 'metadata changed after target perturbation')
                     print(f'SKIP {name}: no fresh picker frame on input client after drift', flush=True)
                     return
             for index, (sender, data) in enumerate(keys):
+                progress.stage = 'popup-input'
                 go.require(not popup_exit.exited(queue, pid, 0), 'picker exited before scheduled input')
                 clients[sender].send(data)
                 if index == 0 and prompt:
+                    progress.stage = 'popup-menu'
                     wait_prompt(clients, clients[sender], prompt)
                     go.require(not popup_exit.exited(queue, pid, 0), 'picker exited at confirmation prompt')
+            progress.stage = 'popup-exit'
             go.require(popup_exit.exited(queue, pid, 8), 'missing picker NOTE_EXIT')
         except BaseException:
             session.retain_profile = True
             raise
+    progress.check_cleanup()
+    progress.stage = 'popup-readback'
     expected = original if change is None else assignments(original, change, owner)
     go.require(project(session) == expected, 'A readback mismatch')
     if change is not None:
@@ -346,12 +401,12 @@ def exercise(a, b, binary, lib, guard, git, progress):
     baseline_b = project(b)
     focus(a, root)
     progress.stage = 'client-admission'
-    with ExitStack() as stack:
+    with ExitStack() as stack, progress.capture():
         journal = a.paths[0].with_name('herdr-server.log')
         journal_id = go.owned(a.root, journal)
         clients = []
-        for _ in range(2):
-            client = Client(a, stack)
+        for index in (1, 2):
+            client = Client(a, stack, progress, index)
             clients.append(client)
             bounded(client.drain, 8, 'attach-only client produced no frame')
 
@@ -364,9 +419,13 @@ def exercise(a, b, binary, lib, guard, git, progress):
             bounded(admitted, 8, 'distinct active clients not confirmed')
 
         def run(name, **kwargs):
+            progress.stage = 'popup-input-integrity'
             guard()
-            trial(a, binary, clients, lib, name, owner, slots, **kwargs)
+            trial(a, binary, clients, lib, name, owner, slots, progress=progress, **kwargs)
+            progress.check_cleanup()
+            progress.stage = 'popup-readback-b'
             go.require(project(b) == baseline_b, 'B readback changed')
+            progress.stage = 'popup-input-integrity'
             guard()
 
         progress.stage = 'popup-scenarios'
@@ -413,7 +472,42 @@ def exercise(a, b, binary, lib, guard, git, progress):
             return expected
 
         run('linked target disappears before confirmation', keys=((1, ENTER),), disturb=remove)
+    progress.check_cleanup()
     print('SKIP visual verdict, duplicate final keystrokes, pre-entry races and RPC-attempt audit', flush=True)
+
+
+def finish_servers(sessions, guard, verify_checkout, progress):
+    for s in reversed(sessions):
+        tag = 'server-a' if s.label == 'A' else 'server-b'
+        try:
+            go.stop(s)
+        except Exception as exc:  # noqa: BLE001 — continue with the other owned server.
+            progress.cleanup.append((f'{tag}-stop', go.reason(exc)))
+            progress.close(f'{tag}-fallback', stop_child, s.process)
+        if getattr(s, 'retain_profile', False):
+            progress.cleanup.append((f'{tag}-picker', 'picker exit unconfirmed'))
+    progress.close('input-postcheck', guard)
+    interrupted, bench.interrupted = bench.interrupted, None
+    try:
+        progress.close('checkout-postcheck', verify_checkout)
+    finally:
+        bench.interrupted = interrupted
+
+
+def remove_profile(root, initial):
+    go.require(root.resolve(strict=True) == root and bench.identity(root.lstat()) == initial, 'profile identity changed')
+    try:
+        shutil.rmtree(root)
+    except OSError as exc:
+        raise go.StandError('private profile removal failed') from exc
+    go.require(not os.path.lexists(root), 'private profile removal failed')
+
+
+def finish_profile(root, initial, progress):
+    progress.close('cleanup-interrupt', bench.check_interrupt)
+    progress.check_cleanup()
+    progress.close('profile-removal', remove_profile, root, initial)
+    progress.check_cleanup()
 
 
 def run(args, progress):
@@ -432,10 +526,10 @@ def run(args, progress):
     go.require(original.get(args.herdr) == expected_herdr, 'approved Herdr SHA mismatch')
     progress.stage = 'private-profile'
     root = Path(tempfile.mkdtemp(prefix='wp-', dir='/private/tmp'))
-    initial = bench.identity(root.lstat())
     sessions = []
-    verified = False
+    removed = False
     try:
+        initial = bench.identity(root.lstat())
         go.require(root.resolve(strict=True) == root and stat.S_IMODE(root.stat().st_mode) == 0o700, 'private root')
         profiles = []
         for label in ('A', 'B'):
@@ -472,6 +566,9 @@ def run(args, progress):
         def guard():
             go.require(all(physical(p) == digest for p, digest in tracked_inputs.items()), 'stand input SHA changed')
 
+        def verify_checkout():
+            go.require(repository(args.git, profiles[0][1], args.revision) == manifest, 'checkout manifest changed')
+
         print(f'checkout manifest {manifest}; production binary {tracked_inputs[binary].hex()}', flush=True)
         try:
             for label, (folder, env, _) in zip(('A', 'B'), profiles, strict=True):
@@ -493,37 +590,16 @@ def run(args, progress):
                        and plugin['enabled'] is True and not plugin.get('warnings'), 'private link not confirmed')
             tracked_inputs[reg] = physical(reg)
             exercise(a, b, binary, lib, guard, args.git, progress)
+        except Exception as exc:
+            progress.record(exc)
+            raise
         finally:
-            previous_stage = progress.stage
-            progress.stage = 'cleanup'
-            # Attempt every owned server even if a different one failed cleanup.
-            clean = True
-            for s in reversed(sessions):
-                try:
-                    go.stop(s)
-                except (bench.CheckError, OSError, subprocess.SubprocessError):
-                    clean = False
-                    with suppress(bench.CheckError, OSError, subprocess.SubprocessError):
-                        stop_child(s.process)
-                clean = clean and not getattr(s, 'retain_profile', False)
-            guard()
-            # Read-only Git verification must also run when a signal requested cancellation.
-            interrupted, bench.interrupted = bench.interrupted, None
-            try:
-                go.require(repository(args.git, profiles[0][1], args.revision) == manifest, 'checkout manifest changed')
-            finally:
-                bench.interrupted = interrupted
-            go.require(clean, 'cleanup unconfirmed')
-            progress.stage = previous_stage
-        bench.check_interrupt()
-        progress.stage = 'cleanup'
-        verified = True
+            finish_servers(sessions, guard, verify_checkout, progress)
+        finish_profile(root, initial, progress)
+        removed = True
     finally:
-        if verified and root.resolve(strict=True) == root and bench.identity(root.lstat()) == initial:
-            shutil.rmtree(root)
-            go.require(not os.path.lexists(root), 'private profile removal failed')
-        else:
-            print(f'Private profile retained: {root}', flush=True)
+        if not removed:
+            print(f'Private profile retained if present: {root}', flush=True)
 
 
 def main():
@@ -542,11 +618,16 @@ def main():
     signal.signal(signal.SIGALRM, bench.interrupt)
     signal.alarm(360)
     umask = os.umask(0o077)
-    progress = SimpleNamespace(stage='preflight')
+    progress = Progress()
     try:
         run(args, progress)
-    except (bench.CheckError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
-        print(f'FAIL stand [{progress.stage}]: {go.reason(exc)}', flush=True)
+    except Exception as exc:  # noqa: BLE001 — print only classified diagnostics.
+        progress.record(exc)
+        if progress.primary is not None:
+            stage, reason = progress.primary
+            print(f'FAIL stand [{stage}]: {reason}', flush=True)
+        for stage, reason in progress.cleanup:
+            print(f'FAIL cleanup [{stage}]: {reason}', flush=True)
         return 1
     finally:
         signal.alarm(0)

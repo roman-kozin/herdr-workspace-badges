@@ -178,11 +178,11 @@ class TrialTests(unittest.TestCase):
                       patch.object(witness, 'exited', side_effect=lambda _q, _p, seconds, mode=mode: mode == 'ok' and seconds > 0)):
                     args = (servers, Path('/fixture/bin'), clients, lib, mode, {}, {})
                     if mode == 'ok':
-                        stand.trial(*args, keys=((1, stand.ESC),))
+                        stand.trial(*args, progress=stand.Progress(), keys=((1, stand.ESC),))
                         self.assertFalse(getattr(servers, 'retain_profile', False))
                     else:
                         with self.assertRaises(bench.CheckError):
-                            stand.trial(*args, keys=((1, stand.ESC),))
+                            stand.trial(*args, progress=stand.Progress(), keys=((1, stand.ESC),))
                         self.assertTrue(servers.retain_profile)
                 self.assertEqual(clients[1].send.call_count, expected_inputs)
                 clients[0].send.assert_not_called()
@@ -208,10 +208,121 @@ class TrialTests(unittest.TestCase):
               patch.object(witness, 'arm', return_value=42),
               patch.object(witness, 'exited', side_effect=lambda _q, _p, seconds: seconds > 0)):
             binary = Path('/fixture/bin')
-            stand.trial(session, binary, clients, lib, 'busy', {}, {}, opener=0, busy=True, keys=((1, stand.ESC),))
+            stand.trial(session, binary, clients, lib, 'busy', {}, {}, progress=stand.Progress(),
+                        opener=0, busy=True, keys=((1, stand.ESC),))
         self.assertEqual([x[0] for x in sequence.mock_calls if x[0] != 'writer.drain'],
                          ['action', 'action', 'writer.send'])
         self.assertEqual(sequence.action.call_args.kwargs, {'busy': True})
+
+
+class CleanupTests(unittest.TestCase):
+    def test_primary_cleanup_and_both_preserve_safe_messages(self):
+        argv = ['stand', '--herdr', '/h', '--go', '/g', '--git', '/git', '--revision', 'a' * 40,
+                '--herdr-sha', 'b' * 64, '--approved-offline-live']
+        for primary, cleanup in ((True, False), (False, True), (True, True), (False, False)):
+            with self.subTest(primary=primary, cleanup=cleanup):
+                socket_error = OSError('private socket path')
+                close = Mock(side_effect=socket_error if cleanup else None)
+
+                def run(_args, progress, primary=primary, close=close):
+                    with stand.ExitStack() as stack, progress.capture():
+                        stack.callback(progress.close, 'client-1-stop', close)
+                        progress.stage = 'popup-menu'
+                        if primary:
+                            raise bench.CheckError('private exception payload')
+                    progress.check_cleanup()
+
+                with (patch.object(stand.sys, 'argv', argv), patch.object(stand, 'signal', Mock()),
+                      patch.object(stand.os, 'umask', return_value=0o077), patch.object(stand, 'run', side_effect=run),
+                      patch.object(stand, 'print', create=True) as output):
+                    self.assertEqual(stand.main(), int(primary or cleanup))
+                close.assert_called_once()
+                expected = []
+                if primary:
+                    expected.append('FAIL stand [popup-menu]: isolation-or-api-check')
+                if cleanup:
+                    expected.append('FAIL cleanup [client-1-stop]: io-or-wire')
+                self.assertEqual([call.args[0] for call in output.call_args_list], expected or
+                                 ['PASS scoped A/B readback and cleanup; no visual acceptance'])
+
+    def test_kqueue_callback_does_not_replace_action_error(self):
+        progress = stand.Progress()
+        session, clients, lib = SimpleNamespace(process=object()), [Mock(), Mock()], Mock()
+        queue = Mock()
+        queue.close.side_effect = OSError('private queue path')
+        with (patch.object(stand, 'select', SimpleNamespace(kqueue=Mock(return_value=queue))),
+              patch.object(stand, 'project', return_value={}),
+              patch.object(stand, 'action', side_effect=stand.go.StandError('unexpected Action outcome')),
+              self.assertRaisesRegex(stand.go.StandError, 'unexpected Action outcome')):
+            stand.trial(session, Path('/fixture/bin'), clients, lib, 'Action', {}, {}, progress=progress)
+        self.assertEqual(progress.primary, ('popup-action', 'unexpected Action outcome'))
+        self.assertEqual(progress.cleanup, [('picker-kqueue', 'io-or-wire')])
+        self.assertTrue(session.retain_profile)
+        queue.close.assert_called_once()
+
+    def test_client_callbacks_preserve_primary_and_close_both_fds(self):
+        progress = stand.Progress()
+        session = Mock(paths=[Path('/fake/api'), Path('/fake/client')], sockets=object(), env={})
+        session.socket_identities.return_value = session.sockets
+        child = Mock()
+        with (patch.object(stand.socket, 'socket') as sock,
+              patch.object(stand.os, 'openpty', return_value=(99, 100)),
+              patch.object(stand.os, 'set_blocking'), patch.object(stand.os, 'close') as close,
+              patch.object(stand.fcntl, 'ioctl'), patch.object(stand.subprocess, 'Popen', return_value=child),
+              patch.object(stand, 'stop_child', side_effect=OSError('private child')) as stop,
+              self.assertRaises(bench.CheckError), stand.ExitStack() as stack, progress.capture()):
+            sock.return_value.__enter__.return_value = Mock()
+            stand.Client(session, stack, progress, 2)
+            progress.stage = 'client-admission'
+            raise bench.CheckError('private frame')
+        stop.assert_called_once_with(child)
+        self.assertEqual([call.args for call in close.call_args_list], [(100,), (99,)])
+        self.assertEqual(progress.primary, ('client-admission', 'isolation-or-api-check'))
+        self.assertEqual(progress.cleanup, [('client-2-stop', 'io-or-wire')])
+
+    def test_servers_and_both_postchecks_continue_on_failure(self):
+        a, b = SimpleNamespace(label='A', retain_profile=True), SimpleNamespace(label='B', process=object())
+        progress = stand.Progress()
+        guard = Mock(side_effect=stand.go.StandError('stand input SHA changed'))
+        verify = Mock(side_effect=stand.go.StandError('checkout manifest changed'))
+        with (patch.object(stand.go, 'stop', side_effect=[OSError('private socket'), None]) as stop,
+              patch.object(stand, 'stop_child', side_effect=OSError('private pid')) as fallback):
+            stand.finish_servers([a, b], guard, verify, progress)
+        self.assertEqual([call.args[0] for call in stop.call_args_list], [b, a])
+        fallback.assert_called_once_with(b.process)
+        guard.assert_called_once()
+        verify.assert_called_once()
+        self.assertEqual(progress.cleanup, [
+            ('server-b-stop', 'io-or-wire'), ('server-b-fallback', 'io-or-wire'),
+            ('server-a-picker', 'picker exit unconfirmed'), ('input-postcheck', 'stand input SHA changed'),
+            ('checkout-postcheck', 'checkout manifest changed'),
+        ])
+        with patch.object(stand.shutil, 'rmtree') as remove, self.assertRaises(stand.CleanupFailed):
+            stand.finish_profile(Path('/unused'), None, progress)
+        remove.assert_not_called()
+
+    def test_profile_identity_and_symlink_fail_closed_and_normal_removes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root, moved = base / 'profile', base / 'original'
+            root.mkdir()
+            initial = bench.identity(root.lstat())
+            root.rename(moved)
+            root.mkdir()
+            for symlink in (False, True):
+                with self.subTest(symlink=symlink):
+                    if symlink:
+                        root.rmdir()
+                        root.symlink_to(moved, target_is_directory=True)
+                    progress = stand.Progress()
+                    with patch.object(stand.shutil, 'rmtree') as remove, self.assertRaises(stand.CleanupFailed):
+                        stand.finish_profile(root, initial, progress)
+                    remove.assert_not_called()
+                    self.assertEqual(progress.cleanup, [('profile-removal', 'profile identity changed')])
+            progress = stand.Progress()
+            stand.finish_profile(moved, initial, progress)
+            self.assertFalse(moved.exists())
+            self.assertEqual(progress.cleanup, [])
 
 
 if __name__ == '__main__':
