@@ -26,6 +26,7 @@ from pathlib import Path
 import check_go_hooks as go
 import check_sessions as bench
 import popup_exit
+import popup_screen
 from check_clients import log_events
 from check_hooks import wait_group
 from check_worktrees import linked, primary
@@ -38,9 +39,7 @@ ACTION = 'change-badge'
 BUSY_DIAGNOSTIC = 'badges: Change Badge popup is already open'
 KEY = b'\x02\x1b[24~'
 UP, DOWN, HOME, END, ENTER, ESC = b'\x1b[A', b'\x1b[B', b'\x1b[H', b'\x1b[F', b'\r', b'\x1b'
-MENU = b'Arrows / PgUp / PgDn / Home / End / Enter / Esc'
-SWAP = b'Swap with another automatic assignment?'
-RESET = b'Type RESET, then Enter. Esc cancels.'
+SWAP, RESET = 'swap', 'reset'
 CONFIG = bench.CONFIG + f'''
 [session]
 resume_agents_on_restore = false
@@ -149,15 +148,29 @@ class Progress:
 
 
 def stop_child(child):
+    term_timed_out = False
     if child.poll() is None:
         child.terminate()
         try:
             child.wait(timeout=2)
         except subprocess.TimeoutExpired:
             child.kill()
-            child.wait(timeout=3)
-    child.wait(timeout=0)
-    wait_group(child.pid, seconds=3)
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired as exc:
+                raise go.StandError('TERM timeout; KILL timeout') from exc
+            term_timed_out = True
+    suffix = ' after TERM timeout and KILL' if term_timed_out else ''
+    try:
+        child.wait(timeout=0)
+    except subprocess.TimeoutExpired as exc:
+        raise go.StandError('reap timeout' + suffix) from exc
+    try:
+        wait_group(child.pid, seconds=3)
+    except bench.CheckError as exc:
+        if str(exc) != 'cleanup: process group still present':
+            raise
+        raise go.StandError('process group timeout' + suffix) from exc
 
 
 class Client:
@@ -171,7 +184,7 @@ class Client:
         with ExitStack() as slave_stack, progress.capture():
             slave_stack.callback(progress.close, f'client-{index}-slave', os.close, slave)
             os.set_blocking(master, False)
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 38, 132, 0, 0))
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', popup_screen.ROWS, popup_screen.COLS, 0, 0))
             # This CLI never starts threads; only its new client gets a controlling terminal.
             go.require(threading.active_count() == 1, 'client launch requires single-threaded stand')
             self.process = subprocess.Popen([session.binary, '--session', session.name, 'client'],
@@ -180,19 +193,21 @@ class Client:
                                             preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))  # noqa: PLW1509
             stack.callback(progress.close, f'client-{index}-stop', stop_child, self.process)
         progress.check_cleanup()
-        self.screen = b''
+        self.screen = popup_screen.Screen()
 
     def drain(self):
         go.require(self.process.poll() is None, 'attach-only client exited')
+        size = fcntl.ioctl(self.fd, termios.TIOCGWINSZ, bytes(8))
+        if struct.unpack('HHHH', size)[:2] != (popup_screen.ROWS, popup_screen.COLS):
+            self.screen.invalidate()
         for _ in range(16):
             try:
                 chunk = os.read(self.fd, 8192)
             except BlockingIOError:
-                break
+                return self.screen.complete
             go.require(chunk, 'client terminal EOF')
-            self.screen = (self.screen + chunk)[-65536:]
-        # Only fixed production prompt literals are sampled, never printed or retained on disk.
-        return re.sub(rb'\x1b\[[0-9;]*m', b'', self.screen)
+            self.screen.feed(chunk)
+        return False  # Buffered output may still invalidate the current observation.
 
     def send(self, keys):
         bench.check_interrupt()
@@ -281,21 +296,53 @@ def action(session, binary, client=None, *, busy=False):
     bounded(done, 8, 'Action not settled')
 
 
-def wait_prompt(clients, client, prompt):
-    def visible():
-        screens = [c.drain() for c in clients]
-        return prompt in screens[clients.index(client)]
+def picker_heading(root, slots):
+    go.require(re.fullmatch(r'[A-Za-z0-9:_-]{1,40}', root), 'unsupported fixture workspace ID')
+    slot, mode = slots[root]
+    go.require(1 <= slot <= 32 and mode in ('auto', 'pinned'), 'unsupported fixture assignment')
+    color = ('Blue', 'Green', 'Orange', 'Purple', 'Yellow', 'Pink', 'Cyan', 'Red')[(slot - 1) % 8]
+    shape = ('■', '▲', '◆', '▮')[(slot - 1) // 8]
+    pins = sum(kind == 'pinned' for _, kind in slots.values())
+    return f'Target: "{root}"', f'Current: {color} {shape} #{slot} / {mode}', f'Roots: {len(slots)} / Pins: {pins}'
 
-    bounded(visible, 5, 'expected picker prompt not observed')
+
+class PickerExited(go.StandError):
+    """The armed NOTE_EXIT was observed, not inferred from a missing frame."""
 
 
-def trial(session, binary, clients, lib, name, owner, slots, *, progress, opener=None, writer=0, keys=(),
-          prompt=None, change=None, busy=False, disturb=None):
+class MenuUnknown(go.StandError):
+    """A required client did not prove readiness by the deadline."""
+
+
+def wait_prompt(clients, recipients, heading, epoch, mode, live, *, transition=None, typed=None):
+    deadline = time.monotonic() + 5
+    while True:
+        bench.check_interrupt()
+        live()
+        statuses = []
+        for i, client in enumerate(clients):
+            if not client.drain():
+                statuses.append('unknown')
+            elif client.screen.ready(*heading, mode, epoch[i], transition=None if transition is None else transition[i], typed=typed):
+                statuses.append('ready')
+            else:
+                statuses.append('not-ready')
+        live()
+        if all(statuses[i] == 'ready' for i in recipients):
+            return tuple(c.screen.clock for c in clients)
+        if time.monotonic() >= deadline:
+            raise MenuUnknown(f'picker readiness timeout (client-1={statuses[0]}, client-2={statuses[1]})')
+        time.sleep(0.03)
+
+
+def trial(session, binary, clients, lib, name, owner, slots, *, progress, root, opener=None, writer=0, keys=(),
+          prompt=None, change=None, busy=False, disturb=None, mixed=False):
     progress.stage = 'popup-before'
     original = project(session)
-    for c in clients:
-        c.drain()
-        c.screen = b''
+    heading = picker_heading(root, slots)
+    before = [('modal' if c.screen.modal() else 'clear') if c.drain() else 'unknown' for c in clients]
+    go.require(before == ['clear', 'clear'], f'prior modal/screen check (client-1={before[0]}, client-2={before[1]})')
+    epoch = tuple(c.screen.clock for c in clients)
     progress.stage = 'popup-arming'
     with ExitStack() as witness, progress.capture():
         queue = select.kqueue()
@@ -304,7 +351,13 @@ def trial(session, binary, clients, lib, name, owner, slots, *, progress, opener
             progress.stage = 'popup-action'
             action(session, binary, None if opener is None else clients[opener])
             progress.stage = 'popup-arming'
-            pid = popup_exit.arm(lambda: lib.identities(session.process, binary), queue)
+            identity = []
+
+            def arming_identity():
+                identity[:] = lib.identities(session.process, binary)
+                return list(identity)
+
+            pid = popup_exit.arm(arming_identity, queue)
         except popup_exit.Unarmed:
             # No key is sent to an unverified picker. An unarmed exit is not cleanup evidence.
             print(f'SKIP {name}: picker witness could not be armed', flush=True)
@@ -313,45 +366,52 @@ def trial(session, binary, clients, lib, name, owner, slots, *, progress, opener
         except BaseException:
             session.retain_profile = True
             raise
-        try:
+        def live():
+            if popup_exit.exited(queue, pid, 0):
+                raise PickerExited('picker NOTE_EXIT observed before input')
+            try:
+                current = lib.identities(session.process, binary)
+            except popup_exit.Unarmed:
+                current = []
+            if len(identity) != 1 or identity[0][0] != pid or current != identity:
+                if popup_exit.exited(queue, pid, 0):
+                    raise PickerExited('picker NOTE_EXIT observed before input')
+                raise go.StandError('picker identity unconfirmed without NOTE_EXIT')
+
+        def observe(recipients, mode='list', *, transition=None, typed=None):
             progress.stage = 'popup-menu'
-            c = clients[writer]
-            wait_prompt(clients, c, MENU)
-            go.require(not popup_exit.exited(queue, pid, 0), 'picker exited before input')
+            return wait_prompt(clients, recipients, heading, epoch, mode, live, transition=transition, typed=typed)
+
+        try:
             if busy:
+                observe((writer,))
                 progress.stage = 'popup-action-busy'
                 action(session, binary, busy=True)
-                go.require(not popup_exit.exited(queue, pid, 0), 'busy Action displaced the first picker')
+            transition = None
             if disturb:
+                transition = observe((writer,))
                 progress.stage = 'popup-disturb'
                 original = disturb(original)
-                if popup_exit.exited(queue, pid, 0):
-                    progress.stage = 'popup-readback'
-                    go.require(project(session) == original, 'metadata changed after target perturbation')
-                    print(f'SKIP {name}: Herdr closed picker before confirmation', flush=True)
-                    return
-                c.drain()
-                c.screen = b''
-                progress.stage = 'popup-menu'
                 try:
-                    wait_prompt(clients, c, MENU)
-                except go.StandError:
+                    # No old frame authorizes input after a focus/target change.
+                    observe((keys[0][0],), transition=transition)
+                except (PickerExited, MenuUnknown) as exc:
                     progress.stage = 'popup-exit'
-                    if not popup_exit.exited(queue, pid, 0):
+                    if isinstance(exc, MenuUnknown):
+                        live()
                         session.rpc('popup.close')
                         go.require(popup_exit.exited(queue, pid, 8), 'missing picker NOTE_EXIT after close')
                     progress.stage = 'popup-readback'
                     go.require(project(session) == original, 'metadata changed after target perturbation')
-                    print(f'SKIP {name}: no fresh picker frame on input client after drift', flush=True)
+                    print(f'SKIP {name}: fresh original picker not available after drift', flush=True)
                     return
             for index, (sender, data) in enumerate(keys):
+                mode = prompt if index and prompt else 'list'
+                typed = ('', '', 'RE', 'RESET')[index] if mixed and index else None
+                recipients = (0, 1) if mixed and index == 3 else (sender,)
+                transition = observe(recipients, mode, transition=transition, typed=typed)
                 progress.stage = 'popup-input'
-                go.require(not popup_exit.exited(queue, pid, 0), 'picker exited before scheduled input')
                 clients[sender].send(data)
-                if index == 0 and prompt:
-                    progress.stage = 'popup-menu'
-                    wait_prompt(clients, clients[sender], prompt)
-                    go.require(not popup_exit.exited(queue, pid, 0), 'picker exited at confirmation prompt')
             progress.stage = 'popup-exit'
             go.require(popup_exit.exited(queue, pid, 8), 'missing picker NOTE_EXIT')
         except BaseException:
@@ -408,7 +468,8 @@ def exercise(a, b, binary, lib, guard, git, progress):
         for index in (1, 2):
             client = Client(a, stack, progress, index)
             clients.append(client)
-            bounded(client.drain, 8, 'attach-only client produced no frame')
+            bounded(lambda client=client: client.drain() and client.screen.committed > 0, 8,
+                    'attach-only client produced no supported frame')
 
             def admitted():
                 events = log_events(journal, a.root, journal_id)
@@ -421,7 +482,7 @@ def exercise(a, b, binary, lib, guard, git, progress):
         def run(name, **kwargs):
             progress.stage = 'popup-input-integrity'
             guard()
-            trial(a, binary, clients, lib, name, owner, slots, progress=progress, **kwargs)
+            trial(a, binary, clients, lib, name, owner, slots, progress=progress, root=root, **kwargs)
             progress.check_cleanup()
             progress.stage = 'popup-readback-b'
             go.require(project(b) == baseline_b, 'B readback changed')
@@ -444,8 +505,8 @@ def exercise(a, b, binary, lib, guard, git, progress):
         run('Swap A opens/B confirms', opener=0, writer=1, keys=((0, HOME + ENTER), (1, b'y')), prompt=SWAP,
             change={root: (1, 'pinned'), control: (2, 'auto')})
         reset_slots = {wid: (i, 'auto') for i, wid in enumerate(sorted(slots), 1)}
-        run('Reset A opens / mixed A+B input', opener=0, keys=((0, reset), (0, b'RE'), (1, b'SET' + ENTER)),
-            prompt=RESET, change=reset_slots)
+        run('Reset A opens / mixed A+B input', opener=0, keys=((0, reset), (0, b'RE'), (1, b'SET'), (1, ENTER)),
+            prompt=RESET, change=reset_slots, mixed=True)
         run('linked Pin B opens/A confirms', opener=1, keys=((0, HOME + DOWN * 2 + ENTER),),
             change={**slots, root: (3, 'pinned')})
         run('Reset B opens/A confirms', opener=1, keys=((1, reset), (0, b'RESET' + ENTER)),

@@ -146,6 +146,17 @@ class WorkspaceFixtureTests(unittest.TestCase):
                     output.assert_called_once_with(f'FAIL stand [{stage}]: isolation-or-api-check', flush=True)
 
 
+def mock_clients():
+    clients = [Mock(), Mock()]
+    for client in clients:
+        client.drain.return_value = True
+        client.screen.modal.return_value = False
+    return clients
+
+
+SLOTS = {'root': (1, 'auto')}
+
+
 class TrialTests(unittest.TestCase):
     def setUp(self):
         output = patch.object(stand, 'print', create=True)
@@ -165,9 +176,7 @@ class TrialTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 queue = Mock()
                 servers = SimpleNamespace(process=object())
-                clients = [Mock(), Mock()]
-                for c in clients:
-                    c.drain.return_value = stand.MENU
+                clients = mock_clients()
                 lib = Mock()
                 with (patch.object(stand, 'select', SimpleNamespace(kqueue=Mock(return_value=queue))),
                       patch.object(stand, 'project', return_value={}),
@@ -176,13 +185,13 @@ class TrialTests(unittest.TestCase):
                       patch.object(witness, 'arm', return_value=42,
                                    side_effect=witness.Unarmed('denied') if mode == 'unarmed' else None),
                       patch.object(witness, 'exited', side_effect=lambda _q, _p, seconds, mode=mode: mode == 'ok' and seconds > 0)):
-                    args = (servers, Path('/fixture/bin'), clients, lib, mode, {}, {})
+                    args = (servers, Path('/fixture/bin'), clients, lib, mode, {}, SLOTS)
                     if mode == 'ok':
-                        stand.trial(*args, progress=stand.Progress(), keys=((1, stand.ESC),))
+                        stand.trial(*args, progress=stand.Progress(), root='root', keys=((1, stand.ESC),))
                         self.assertFalse(getattr(servers, 'retain_profile', False))
                     else:
                         with self.assertRaises(bench.CheckError):
-                            stand.trial(*args, progress=stand.Progress(), keys=((1, stand.ESC),))
+                            stand.trial(*args, progress=stand.Progress(), root='root', keys=((1, stand.ESC),))
                         self.assertTrue(servers.retain_profile)
                 self.assertEqual(clients[1].send.call_count, expected_inputs)
                 clients[0].send.assert_not_called()
@@ -198,7 +207,7 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(baseline['panes']['p']['tokens'], {'foreign': 'yes'})
 
     def test_busy_uses_second_action_and_only_then_sends_escape(self):
-        session, clients, lib = SimpleNamespace(process=object()), [Mock(), Mock()], Mock()
+        session, clients, lib = SimpleNamespace(process=object()), mock_clients(), Mock()
         sequence = Mock()
         sequence.attach_mock(clients[1], 'writer')
         with (patch.object(stand, 'select', SimpleNamespace(kqueue=Mock())),
@@ -208,9 +217,9 @@ class TrialTests(unittest.TestCase):
               patch.object(witness, 'arm', return_value=42),
               patch.object(witness, 'exited', side_effect=lambda _q, _p, seconds: seconds > 0)):
             binary = Path('/fixture/bin')
-            stand.trial(session, binary, clients, lib, 'busy', {}, {}, progress=stand.Progress(),
+            stand.trial(session, binary, clients, lib, 'busy', {}, SLOTS, progress=stand.Progress(), root='root',
                         opener=0, busy=True, keys=((1, stand.ESC),))
-        self.assertEqual([x[0] for x in sequence.mock_calls if x[0] != 'writer.drain'],
+        self.assertEqual([x[0] for x in sequence.mock_calls if x[0] in ('action', 'writer.send')],
                          ['action', 'action', 'writer.send'])
         self.assertEqual(sequence.action.call_args.kwargs, {'busy': True})
 
@@ -247,14 +256,14 @@ class CleanupTests(unittest.TestCase):
 
     def test_kqueue_callback_does_not_replace_action_error(self):
         progress = stand.Progress()
-        session, clients, lib = SimpleNamespace(process=object()), [Mock(), Mock()], Mock()
+        session, clients, lib = SimpleNamespace(process=object()), mock_clients(), Mock()
         queue = Mock()
         queue.close.side_effect = OSError('private queue path')
         with (patch.object(stand, 'select', SimpleNamespace(kqueue=Mock(return_value=queue))),
               patch.object(stand, 'project', return_value={}),
               patch.object(stand, 'action', side_effect=stand.go.StandError('unexpected Action outcome')),
               self.assertRaisesRegex(stand.go.StandError, 'unexpected Action outcome')):
-            stand.trial(session, Path('/fixture/bin'), clients, lib, 'Action', {}, {}, progress=progress)
+            stand.trial(session, Path('/fixture/bin'), clients, lib, 'Action', {}, SLOTS, progress=progress, root='root')
         self.assertEqual(progress.primary, ('popup-action', 'unexpected Action outcome'))
         self.assertEqual(progress.cleanup, [('picker-kqueue', 'io-or-wire')])
         self.assertTrue(session.retain_profile)
