@@ -22,6 +22,21 @@ GO_SHA = '46a15c0bf6c9bfb4a4c8e8acd32790daafbf4384113700d878aac11b51d6fc4a'
 HERDR_SHA = 'fb77c2232a05a8035421382c894392f4174e4e38a18e48af3dd0290157c3a7e2'
 GIT = Path('/usr/bin/git')
 XCODE = Path('/usr/bin/xcode-select')
+POSTCHECK_ROLES = frozenset({'root', 'tool', 'build', 'config', 'manifest', 'registry', 'checkout'})
+
+
+def require_unchanged(condition, message, *, postcheck_role=None):
+    if postcheck_role is None:
+        bench.require(condition(), message)
+        return
+    role = postcheck_role if postcheck_role in POSTCHECK_ROLES else 'scope'
+    try:
+        unchanged = condition()
+    except Exception:  # noqa: BLE001 — incomplete evidence, never expose raw errors.
+        raise hooks.StandError(f'{role}/unknown') from None
+    if not unchanged:
+        outcome = 'mismatch' if role != 'scope' else 'unknown'
+        raise hooks.StandError(f'{role}/{outcome}')
 
 
 def config_text():
@@ -64,10 +79,10 @@ def build(root, env, tracked):
     bench.require(tools.is_relative_to(GO.parent.parent), 'Go tool directory not pinned')
     for name in ('asm', 'compile', 'link'):
         path = tools / name
-        tracked[path] = popup.physical(path)
+        tracked[path] = ('tool', popup.physical(path))
     binary = folder / 'herdr-workspace-badges'
     go('build', '-trimpath', '-buildvcs=false', '-o', binary, './cmd/herdr-workspace-badges', seconds=120)
-    tracked[binary] = popup.physical(binary)
+    tracked[binary] = ('build', popup.physical(binary))
     return binary
 
 
@@ -121,22 +136,30 @@ def run(herdr, revision):
         env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_CEILING_DIRECTORIES=str(root), LC_ALL='C')
         progress.stage = 'inputs'
         for tool in (herdr, GO, GIT, XCODE, Path(sys.executable).resolve(), Path('/bin/sh')):
-            tracked[tool] = popup.physical(tool)
-        bench.require(tracked[herdr].hex() == HERDR_SHA and tracked[GO].hex() == GO_SHA, 'pinned tool SHA mismatch')
+            tracked[tool] = ('tool', popup.physical(tool))
+        bench.require(tracked[herdr][1].hex() == HERDR_SHA and tracked[GO][1].hex() == GO_SHA, 'pinned tool SHA mismatch')
         developer = Path(os.fsdecode(popup.command([XCODE, '-p'], env, root, 5).strip()))
         native_git = developer / 'usr/bin/git'
-        tracked[native_git] = popup.physical(native_git)
+        tracked[native_git] = ('tool', popup.physical(native_git))
         checkout = popup.repository(native_git, env, revision)
-        def guard():
-            bench.require(root.resolve(strict=True) == root and bench.identity(root.lstat()) == initial,
-                          'private root changed')
-            bench.require(all(popup.physical(path) == digest for path, digest in tracked.items()), 'stand input SHA changed')
 
-        def verify():
-            guard()
-            bench.require(popup.repository(native_git, env, revision) == checkout, 'checkout manifest changed')
+        def guard(*, final=False):
+            require_unchanged(lambda: root.resolve(strict=True) == root and bench.identity(root.lstat()) == initial,
+                              'private root changed', postcheck_role='root' if final else None)
+            for path, (role, digest) in tracked.items():
+                require_unchanged(lambda path=path, digest=digest: popup.physical(path) == digest, 'stand input SHA changed',
+                                  postcheck_role=role if final else None)
 
-        postcheck = verify
+        def verify(*, final=False):
+            guard(final=final)
+            require_unchanged(lambda: popup.repository(native_git, env, revision) == checkout,
+                              'checkout manifest changed', postcheck_role='checkout' if final else None)
+
+        def verify_final():
+            verify(final=True)
+
+        postcheck = verify_final
+
         progress.stage = 'build'
         binary = build(root, env, tracked)
         config = root / 'c/herdr/config.toml'
@@ -146,11 +169,11 @@ def run(herdr, revision):
         manifest = binary.with_name('herdr-plugin.toml')
         with manifest.open('x', encoding='ascii') as stream:
             stream.write(manifest_text(popup.MANIFEST.read_text(encoding='ascii'), binary))
-        for path in (config, manifest):
-            tracked[path] = popup.physical(path)
+        for role, path in (('config', config), ('manifest', manifest)):
+            tracked[path] = (role, popup.physical(path))
 
         verify()
-        print(f'checkout manifest {checkout}; production binary {tracked[binary].hex()}', flush=True)
+        print(f'checkout manifest {checkout}; production binary {tracked[binary][1].hex()}', flush=True)
         progress.stage = 'server'
         bench.require(bench.binary_version(herdr, env, root) == '0.9.5', 'expected Herdr 0.9.5')
         session = bench.Session(herdr, root, env, 'M', '0.9.5')
@@ -164,7 +187,7 @@ def run(herdr, revision):
                                      'plugin_linked', 'plugin')
         bench.require(entry['plugin_id'] == popup.PLUGIN and entry['manifest_path'] == str(manifest)
                       and entry['enabled'] is True and not entry.get('warnings'), 'private link not confirmed')
-        tracked[registry] = popup.physical(registry)
+        tracked[registry] = ('registry', popup.physical(registry))
         progress.stage = 'workspaces'
         seed(session)
         progress.stage = 'attach'

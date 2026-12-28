@@ -47,6 +47,75 @@ class ManualTests(unittest.TestCase):
             self.assertTrue(root.is_dir())
             output.assert_any_call(f'Private profile retained (do not reuse): {root}', flush=True)
 
+    def test_postcheck_labels_are_fixed_and_ambiguous_evidence_is_unknown(self):
+        private = '/secret/path: raw data'
+        progress = manual.popup.Progress()
+        roles = {'root', 'tool', 'build', 'config', 'manifest', 'registry', 'checkout'}
+        self.assertEqual(manual.POSTCHECK_ROLES, roles)
+        for role in sorted(roles):
+            check = Mock(return_value=False)
+            progress.close('postcheck', manual.require_unchanged, check, private)
+            check.assert_called_once_with()
+            self.assertEqual(progress.cleanup.pop(), ('postcheck', 'isolation-or-api-check'))
+            with progress.teardown('postcheck'):
+                manual.require_unchanged(check, private, postcheck_role=role)
+            self.assertEqual(progress.cleanup.pop(), ('postcheck', f'{role}/mismatch'))
+        for role, expected in (('checkout', 'checkout/unknown'), ('registry', 'registry/unknown'),
+                               (private, 'scope/unknown')):
+            # Even an error mentioning a mismatch may combine several failed predicates.
+            check = Mock(side_effect=manual.bench.CheckError(f'mismatch or read failure: {private}'))
+            with progress.teardown('postcheck'):
+                manual.require_unchanged(check, private, postcheck_role=role)
+            self.assertEqual(progress.cleanup.pop(), ('postcheck', expected))
+
+    def test_final_postcheck_keeps_primary_and_stop_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            binary = root / 'fake-build'
+            (root / 'c').mkdir()
+            session = Mock()
+            phases = []
+
+            def build(_root, _env, tracked):
+                tracked[binary] = ('build', bytes(32))
+                return binary
+
+            def stop(_session):
+                phases.append('stop')
+                raise manual.bench.CheckError('secret stop failure')
+
+            def physical(path):
+                if path.name == 'plugins.json' and phases:
+                    phases.append('postcheck')
+                    return b'changed registry'
+                return bytes(32)
+
+            with (patch.object(manual.tempfile, 'mkdtemp', return_value=str(root)),
+                  patch.object(manual.hooks, 'profile_env', return_value={}),
+                  patch.object(manual, 'GO_SHA', '00' * 32), patch.object(manual, 'HERDR_SHA', '00' * 32),
+                  patch.object(manual.popup, 'physical', side_effect=physical),
+                  patch.object(manual.popup, 'repository', return_value='fake checkout'),
+                  patch.object(manual.popup, 'command', return_value=b'/fake/developer'),
+                  patch.object(manual, 'build', side_effect=build),
+                  patch.object(manual.bench, 'binary_version', return_value='0.9.5'),
+                  patch.object(manual.bench, 'Session', return_value=session),
+                  patch.object(manual.popup, 'project', return_value={'workspaces': {}, 'tabs': {}, 'panes': {}}),
+                  patch.object(manual.bench, 'result_payload', return_value={
+                      'plugin_id': manual.popup.PLUGIN, 'manifest_path': str(root / 'herdr-plugin.toml'), 'enabled': True}),
+                  patch.object(manual, 'seed'),
+                  patch.object(manual, 'attach', side_effect=manual.bench.CheckError('secret attach failure')),
+                  patch.object(manual.hooks, 'stop', side_effect=stop),
+                  patch.object(manual.popup, 'stop_child', side_effect=lambda *_: phases.append('fallback')),
+                  patch.object(manual, 'print', create=True) as output):
+                self.assertEqual(manual.run(Path('/fake/herdr'), 'a' * 40), 1)
+            self.assertEqual(phases, ['stop', 'fallback', 'postcheck'])
+            lines = [entry.args[0] for entry in output.call_args_list]
+            self.assertEqual([line for line in lines if line.startswith('FAIL')], [
+                'FAIL manual [attach]: isolation-or-api-check',
+                'FAIL cleanup [server-stop]: isolation-or-api-check',
+                'FAIL cleanup [postcheck]: registry/mismatch',
+            ])
+
     def test_linked_readiness_rejects_independent_marker(self):
         marker = {'wsb_01': '■'}
         root = {'tokens': marker | {'wsb_state': '1:auto'}}
