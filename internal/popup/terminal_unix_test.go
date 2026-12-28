@@ -22,6 +22,8 @@ func TestTTYKeyFraming(t *testing.T) {
 		{"Esc", "\x1b", "\x1b", errKeyTimeout, 2, false},
 		{"CSI then Enter", "\x1b[A\r", "\x1b[A", nil, 3, false},
 		{"SS3", "\x1bOB", "\x1bOB", nil, 3, false},
+		{"Left", "\x1b[D", "\x1b[D", nil, 3, false},
+		{"Right SS3", "\x1bOC", "\x1bOC", nil, 3, false},
 		{"Page Down", "\x1b[6~", "\x1b[6~", nil, 4, false},
 		{"paste cannot confirm", "\x1b[200~RESET\r", "", nil, 3, true},
 		{"OSC cannot confirm", "\x1b]y\r", "", nil, 2, true},

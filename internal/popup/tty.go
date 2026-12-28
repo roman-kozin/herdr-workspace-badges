@@ -42,7 +42,7 @@ func Choose(t Terminal, v View) (choice badges.Change, err error) {
 	if restore == nil {
 		return choice, errors.New("terminal restoration unavailable")
 	}
-	cursor, top := 0, 0
+	cursor, action := m.cursor, -1
 	var pending badges.Change
 	var typed string
 	for {
@@ -54,33 +54,26 @@ func Choose(t Terminal, v View) (choice badges.Change, err error) {
 			return choice, errors.New("terminal too small for Change Badge")
 		}
 		cols, height = min(cols, 120), min(height, 64)
-		page := height - len(m.header) - 2
-		lines := append([]string(nil), m.header...)
+		const separator = " · "
+		lines := []string{m.name(m.target, cols-1-cells(separator+m.current)) + separator + m.current,
+			"Shared tab · Anyone can confirm"}
 		switch pending.Action {
 		case badges.Swap:
-			lines = append(lines, "Swap with another automatic assignment?", m.rows[cursor].text,
+			r := m.rows[cursor]
+			other := "Swap with "
+			lines = append(lines, "Swap with another automatic assignment?",
+				other+m.name(r.owner, cols-1-cells(other)), describe(r.change.Slot)+" · Swap",
 				"Your old slot goes to the other owner.", "Press y to confirm; Enter or Esc cancels.")
 		case badges.Reset:
-			lines = append(lines, m.resetPrompt(v.Session)...)
+			lines = append(lines, m.resetPrompt()...)
 			lines = append(lines, "> "+typed)
 		default:
-			top = max(0, min(top, len(m.rows)-page))
-			if cursor < top {
-				top = cursor
-			}
-			if cursor >= top+page {
-				top = cursor - page + 1
-			}
-			for i := top; i < min(top+page, len(m.rows)); i++ {
-				prefix := "  "
-				if i == cursor {
-					prefix = "> "
-				}
-				lines = append(lines, prefix+m.rows[i].text)
-			}
-			lines = append(lines, "Arrows / PgUp / PgDn / Home / End / Enter / Esc")
+			lines = append(lines, m.grid(cursor, action, cols)...)
 		}
-		image := frame(cols, lines)
+		image, err := frame(cols, height, lines)
+		if err != nil {
+			return choice, err
+		}
 		if n, err := io.WriteString(t, image); err != nil {
 			return choice, err
 		} else if n != len(image) {
@@ -127,34 +120,19 @@ func Choose(t Terminal, v View) (choice badges.Change, err error) {
 				return choice, nil
 			}
 		default:
-			switch key {
-			case "\x1b[A", "\x1bOA":
-				cursor = max(0, cursor-1)
-			case "\x1b[B", "\x1bOB":
-				cursor = min(len(m.rows)-1, cursor+1)
-			case "\x1b[5~":
-				cursor = max(0, cursor-page)
-			case "\x1b[6~":
-				cursor = min(len(m.rows)-1, cursor+page)
-			case "\x1b[H", "\x1bOH", "\x1b[1~", "\x1b[7~":
-				cursor = 0
-			case "\x1b[F", "\x1bOF", "\x1b[4~", "\x1b[8~":
-				cursor = len(m.rows) - 1
-			default:
-				if !enter {
-					continue
-				}
-				selected := m.rows[cursor].change
-				switch selected.Action {
-				case badges.Swap, badges.Reset:
-					pending = selected
-				case badges.Pin, badges.Unpin:
-					return selected, nil
-				default:
-					if cursor == len(m.rows)-1 {
-						return choice, nil
-					}
-				}
+			if !enter {
+				cursor, action = move(key, cursor, action, len(m.rows), len(m.actions))
+				continue
+			}
+			selected := m.rows[cursor].change
+			if action >= 0 {
+				selected = m.actions[action].change
+			}
+			switch selected.Action {
+			case badges.Swap, badges.Reset:
+				pending = selected
+			case badges.Pin, badges.Unpin:
+				return selected, nil
 			}
 		}
 	}

@@ -216,7 +216,7 @@ func (t *TTY) nextByte(until time.Time) (byte, error) {
 
 func (t *TTY) ReadKey() (string, error) { return readTTYKey(t.nextByte) }
 
-var terminalKeys = [...]string{"\x1b[A", "\x1b[B", "\x1b[H", "\x1b[F", "\x1bOA", "\x1bOB", "\x1bOH", "\x1bOF", "\x1b[1~", "\x1b[4~", "\x1b[5~", "\x1b[6~", "\x1b[7~", "\x1b[8~"}
+var terminalKeys = [...]string{"\x1b[C", "\x1b[D", "\x1bOC", "\x1bOD", "\x1b[A", "\x1b[B", "\x1b[H", "\x1b[F", "\x1bOA", "\x1bOB", "\x1bOH", "\x1bOF", "\x1b[1~", "\x1b[4~", "\x1b[5~", "\x1b[6~", "\x1b[7~", "\x1b[8~"}
 
 func readTTYKey(next func(time.Time) (byte, error)) (string, error) {
 	b, err := next(time.Time{})

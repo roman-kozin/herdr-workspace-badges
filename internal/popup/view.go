@@ -5,31 +5,46 @@ package popup
 import (
 	"errors"
 	"fmt"
-	"math"
 	"slices"
-	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/roman-kozin/herdr-workspace-badges/internal/badges"
 )
 
-// View describes one fixed target and the snapshot shown to the user. Session
-// is a display label; Snapshot.Session is opaque and is never displayed.
+// Labels are display-only and never participate in a Change.
 type View struct {
 	Target, Session string
 	Snapshot        badges.Snapshot
+	Labels          map[string]string
 }
 
 type row struct {
-	text   string
-	change badges.Change
+	status, owner string
+	change        badges.Change
 }
 
 type menu struct {
-	header      []string
-	rows        []row
-	roots, pins int
+	target, current string
+	rows            []row
+	actions         []menuAction
+	cursor          int
+	roots, pins     int
+	names           map[string]string
 }
+
+type menuAction struct {
+	label  string
+	change badges.Change
+}
+
+const (
+	graphicCols = 8
+	gridRows    = 4
+	graphicEnd  = graphicCols * gridRows
+	numericCols = 2
+)
 
 func makeMenu(v View) (menu, error) {
 	var m menu
@@ -42,6 +57,12 @@ func makeMenu(v View) (menu, error) {
 	}
 	if _, err := badges.Apply(v.Snapshot, v.Snapshot, badges.Change{Action: badges.Reconcile}); err != nil {
 		return m, errors.New("invalid badge snapshot")
+	}
+	m.names = displayNames(v)
+	m.target = v.Target
+	m.current = "Unassigned"
+	if target.State == badges.AssignedRoot {
+		m.current = colored(target.Assignment.Slot) + " " + mode(target.Assignment.Mode)
 	}
 	owners := make(map[int]string)
 	var extra []int
@@ -60,117 +81,261 @@ func makeMenu(v View) (menu, error) {
 		}
 		slot := ws.Assignment.Slot
 		owners[slot] = id
-		if slot > 32 {
+		if slot > graphicEnd {
 			extra = append(extra, slot)
 		}
 	}
-	for slot := 33; ; slot++ {
+	// A missing slot occurs after at most len(owners) consecutive occupied slots.
+	for slot := graphicEnd + 1; ; slot++ {
 		if owners[slot] == "" {
 			extra = append(extra, slot)
 			break
 		}
-		if slot == math.MaxInt {
-			break
-		}
 	}
 	slices.Sort(extra)
-	current := "none"
-	if target.State == badges.AssignedRoot {
-		current = slotText(target.Assignment.Slot) + " / " + mode(target.Assignment.Mode)
-	}
-	m.header = []string{"Change Badge", "Target: " + safe(v.Target), "Current: " + current,
-		"Shared tab: keystrokes can mix. Any viewer of", "this tab can confirm changes, including Reset."}
 	add := func(slot int) {
-		label := slotText(slot)
-		change := badges.Change{Target: v.Target, Slot: slot}
-		owner := owners[slot]
+		r := row{owner: owners[slot], change: badges.Change{Target: v.Target, Slot: slot}}
 		switch {
-		case owner == "":
-			change.Action = badges.Pin
-			label += " / free"
-		case owner == v.Target:
-			change.Action = badges.Pin
-			label += " / current " + mode(target.Assignment.Mode) + " " + safe(owner)
-		case v.Snapshot.Workspaces[owner].Assignment.Mode == badges.Pinned:
-			label += " / pinned (unavailable) " + safe(owner)
+		case r.owner == "":
+			r.change.Action, r.status = badges.Pin, "Available"
+		case r.owner == v.Target:
+			m.cursor = len(m.rows)
+			r.change.Action, r.status, r.owner = badges.Pin, "Current", ""
+		case v.Snapshot.Workspaces[r.owner].Assignment.Mode == badges.Pinned:
+			r.status = "Pinned by"
 		default:
-			change.Action = badges.Swap
-			label += " / auto (swap) " + safe(owner)
+			r.change.Action, r.status = badges.Swap, "Swap with"
 		}
 		if pending {
-			change.Action = 0
+			r.change.Action = 0
 		}
-		m.rows = append(m.rows, row{label, change})
+		m.rows = append(m.rows, r)
 	}
-	for slot := 1; slot <= 32; slot++ {
+	for slot := 1; slot <= graphicEnd; slot++ {
 		add(slot)
 	}
 	for _, slot := range extra {
 		add(slot)
 	}
 	if !pending && target.Assignment.Mode == badges.Pinned {
-		m.rows = append(m.rows, row{"Unpin (keep current slot)", badges.Change{Action: badges.Unpin, Target: v.Target}})
+		m.actions = append(m.actions, menuAction{label: "Unpin", change: badges.Change{Action: badges.Unpin, Target: v.Target}})
 	}
-	m.rows = append(m.rows, row{"Reset session...", badges.Change{Action: badges.Reset}}, row{text: "Cancel"})
+	m.actions = append(m.actions, menuAction{label: "Reset all…", change: badges.Change{Action: badges.Reset}})
 	return m, nil
 }
 
-func slotText(slot int) string {
-	key, mark, _ := badges.Marker(slot)
-	colors := [...]string{"Blue", "Green", "Orange", "Purple", "Yellow", "Pink", "Cyan", "Red"}
-	text := colors[key[len(key)-1]-'1'] + " " + mark
-	if slot <= 32 {
-		text += " #" + strconv.Itoa(slot)
+// This is the default Setup palette, independent of custom sidebar styling.
+var colors = [...]struct {
+	name string
+	rgb  uint32
+}{
+	{"Blue", 0x4D9FFF}, {"Green", 0x43D17A}, {"Orange", 0xFF8C32}, {"Purple", 0xAE7AFF},
+	{"Yellow", 0xFFD43B}, {"Pink", 0xFF62C0}, {"Cyan", 0x20D9E5}, {"Red", 0xFF5252},
+}
+
+func colored(slot int) string {
+	_, glyph, _ := badges.Marker(slot)
+	rgb := colors[(slot-1)%8].rgb
+	return fmt.Sprintf("\x1b[38;2;%d;%d;%dm%s\x1b[0m", rgb>>16, rgb>>8&255, rgb&255, glyph)
+}
+
+func describe(slot int) string {
+	name := colors[(slot-1)%8].name
+	if slot > graphicEnd {
+		return fmt.Sprintf("%s %d", name, slot)
 	}
-	return text
+	return name + " " + [...]string{"square", "triangle", "diamond", "bar"}[(slot-1)/8]
 }
 
 func mode(m badges.Mode) string {
 	if m == badges.Pinned {
-		return "pinned"
+		return "Pinned"
 	}
-	return "auto"
+	return "Auto"
 }
 
-func safe(s string) string {
-	const limit = 40
-	if len(s) > limit {
-		end := 0
-		for i := range s {
-			if i > limit {
-				break
-			}
-			end = i
-		}
-		return strconv.QuoteToASCII(s[:end]) + "..."
+func safeLabel(s string) string {
+	if !utf8.ValidString(s) {
+		return ""
 	}
-	return strconv.QuoteToASCII(s)
-}
-
-func frame(width int, lines []string) string {
-	var b strings.Builder
-	b.WriteString("\x1b[H\x1b[2J")
-	for i, line := range lines {
-		if i != 0 {
-			b.WriteString("\r\n")
-		}
-		remaining := width - 1 // Avoid the terminal's automatic wrap column.
-		for _, r := range line {
-			cost := 1
-			if r > 127 {
-				cost = 2
-			}
-			remaining -= cost
-			if remaining < 0 {
-				break
-			}
-			b.WriteRune(r)
+	for _, r := range s {
+		if r == utf8.RuneError || !unicode.IsPrint(r) || unicode.Is(unicode.Cf, r) || unicode.IsMark(r) {
+			return ""
 		}
 	}
-	return b.String()
+	return strings.TrimSpace(s)
 }
 
-func (m menu) resetPrompt(session string) []string {
-	return []string{"Reset session: " + safe(session), fmt.Sprintf("Roots: %d / Pins: %d", m.roots, m.pins),
+func displayNames(v View) map[string]string {
+	names, counts := make(map[string]string), make(map[string]int)
+	for id := range v.Snapshot.Workspaces {
+		if label := safeLabel(v.Labels[id]); label != "" {
+			names[id] = label
+			counts[foldLabel(label)]++
+		}
+		if !strings.EqualFold(id, names[id]) {
+			counts[foldLabel(id)]++
+		}
+	}
+	for id, name := range names {
+		if counts[foldLabel(name)] != 1 {
+			delete(names, id)
+		}
+	}
+	return names
+}
+
+func foldLabel(s string) string {
+	return strings.Map(func(r rune) rune {
+		lowest := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			lowest = min(lowest, next)
+		}
+		return lowest
+	}, s)
+}
+
+func (m menu) name(id string, room int) string {
+	if name := m.names[id]; name != "" && cells(name) <= room {
+		return name
+	}
+	if name := safeLabel(id); name != "" && cells(name) <= room {
+		return name
+	}
+	// Quote unusual IDs; the frame refuses to display a clipped identity.
+	return fmt.Sprintf("%+q", id)
+}
+
+// Count non-ASCII conservatively as two cells. Only trusted SGR is zero-width.
+func cells(s string) int {
+	n := 0
+	for len(s) > 0 {
+		if rest, ok := strings.CutPrefix(s, "\x1b[0m"); ok {
+			s = rest
+			continue
+		}
+		if rgb, ok := strings.CutPrefix(s, "\x1b[38;2;"); ok {
+			params, rest, found := strings.Cut(rgb, "m")
+			if found && params != "" && strings.Trim(params, "0123456789;") == "" {
+				s = rest
+				continue
+			}
+		}
+		r, width := utf8.DecodeRuneInString(s)
+		s = s[width:]
+		n++
+		if r > 127 {
+			n++
+		}
+	}
+	return n
+}
+
+func frame(width, height int, lines []string) (string, error) {
+	if len(lines) > height {
+		return "", errors.New("Change Badge layout too tall")
+	}
+	for _, line := range lines {
+		if cells(line) >= width {
+			return "", errors.New("Change Badge text does not fit terminal")
+		}
+	}
+	return "\x1b[H\x1b[2J" + strings.Join(lines, "\r\n"), nil
+}
+
+// pageAt is shared by drawing and movement. A numeric cell can fit any int.
+func pageAt(cursor, count int) (start, end, cols, cellWidth int) {
+	if cursor < graphicEnd {
+		return 0, graphicEnd, graphicCols, 6
+	}
+	const capacity = numericCols * gridRows
+	start = graphicEnd + (cursor-graphicEnd)/capacity*capacity
+	return start, min(start+capacity, count), numericCols, 24
+}
+
+func move(key string, cursor, action, count, actions int) (int, int) {
+	start, end, cols, _ := pageAt(cursor, count)
+	row := start + (cursor-start)/cols*cols
+	switch key {
+	case "\x1b[A", "\x1bOA":
+		if action >= 0 {
+			return cursor, action - 1
+		}
+		if row > start {
+			return cursor - cols, -1
+		}
+	case "\x1b[B", "\x1bOB":
+		if action >= 0 || row+cols >= end {
+			return cursor, min(action+1, actions-1)
+		}
+		return min(cursor+cols, end-1), -1
+	case "\x1b[C", "\x1bOC":
+		if action < 0 {
+			return min(cursor+1, row+cols-1, end-1), -1
+		}
+	case "\x1b[D", "\x1bOD":
+		if action < 0 {
+			return max(row, cursor-1), -1
+		}
+	case "\x1b[5~":
+		if start > 0 {
+			previous, _, _, _ := pageAt(start-1, count)
+			return previous, -1
+		}
+	case "\x1b[6~":
+		if end < count {
+			return end, -1
+		}
+	case "\x1b[H", "\x1bOH", "\x1b[1~", "\x1b[7~":
+		return 0, -1
+	case "\x1b[F", "\x1bOF", "\x1b[4~", "\x1b[8~":
+		return count - 1, -1
+	}
+	return cursor, action
+}
+
+func (m menu) grid(cursor, action, width int) []string {
+	start, end, cols, cellWidth := pageAt(cursor, len(m.rows))
+	var lines []string
+	for first := start; first < end; first += cols {
+		var line strings.Builder
+		for i := first; i < min(first+cols, end); i++ {
+			mark := colored(m.rows[i].change.Slot)
+			cell := " " + mark + " "
+			if i == cursor && action < 0 {
+				cell = "[" + mark + "]"
+			}
+			line.WriteString(cell)
+			line.WriteString(strings.Repeat(" ", cellWidth-cells(cell)))
+		}
+		lines = append(lines, strings.TrimRight(line.String(), " "))
+	}
+	if action < 0 {
+		r := m.rows[cursor]
+		detail := describe(r.change.Slot) + " · " + r.status
+		if r.owner != "" {
+			room := width - cells(detail) - 2
+			owner := m.name(r.owner, room)
+			if cells(owner) > room {
+				lines = append(lines, detail)
+				detail = m.name(r.owner, width-1)
+			} else {
+				detail += " " + owner
+			}
+		}
+		lines = append(lines, detail)
+	}
+	for i, a := range m.actions {
+		label := " " + a.label
+		if i == action {
+			label = "[" + a.label + "]"
+		}
+		lines = append(lines, label)
+	}
+	return append(lines, "Arrows / PgUp / PgDn / Home / End / Enter / Esc")
+}
+
+func (m menu) resetPrompt() []string {
+	return []string{"Reset all badges in this session?", fmt.Sprintf("Roots: %d / Pins: %d", m.roots, m.pins),
 		"All pins in this session will be removed.", "Type RESET, then Enter. Esc cancels."}
 }

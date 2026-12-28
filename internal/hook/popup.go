@@ -2,6 +2,7 @@ package hook
 
 import (
 	"context"
+	"encoding/json"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -94,7 +95,12 @@ func OpenPopup(ctx context.Context, socket string, b PopupBinding, opened PopupT
 	}
 	roots, _ := workspaceRoots(s)
 	view := popup.View{Target: b.Root, Session: socket, Snapshot: badges.Snapshot{Session: socket, Complete: true, Workspaces: make(map[string]badges.Workspace, len(roots))}}
+	view.Labels = make(map[string]string)
 	for id, root := range roots {
+		var label string
+		if json.Unmarshal(s.spaces[id].Label, &label) == nil && label != "" {
+			view.Labels[id] = label
+		}
 		w := badges.Workspace{State: badges.NonRoot}
 		if id == root {
 			w.State = badges.NewRoot

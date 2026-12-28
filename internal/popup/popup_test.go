@@ -4,6 +4,8 @@ import (
 	"errors"
 	"io"
 	"math"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -12,7 +14,7 @@ import (
 
 func fixture() View {
 	return View{Target: "target", Session: "private", Snapshot: badges.Snapshot{Complete: true, Session: "opaque", Workspaces: map[string]badges.Workspace{
-		"target": {State: badges.AssignedRoot, Assignment: badges.Assignment{Slot: 1, Mode: badges.Pinned}},
+		"target": {State: badges.AssignedRoot, Assignment: badges.Assignment{Slot: 6, Mode: badges.Pinned}},
 		"other":  {State: badges.AssignedRoot, Assignment: badges.Assignment{Slot: 2, Mode: badges.Auto}},
 		"locked": {State: badges.AssignedRoot, Assignment: badges.Assignment{Slot: 3, Mode: badges.Pinned}},
 		"big":    {State: badges.AssignedRoot, Assignment: badges.Assignment{Slot: math.MaxInt, Mode: badges.Auto}},
@@ -27,11 +29,11 @@ func TestSparseAndSafe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(m.rows) != 38 || m.rows[32].change.Slot != 33 || m.rows[33].change.Slot != 34 || m.rows[34].change.Slot != math.MaxInt {
+	if len(m.rows) != 35 || m.rows[32].change.Slot != 33 || m.rows[33].change.Slot != 34 || m.rows[34].change.Slot != math.MaxInt {
 		t.Fatalf("unexpected sparse menu: %+v", m.rows)
 	}
-	if s := m.rows[32].text; len(s) > 200 || strings.ContainsAny(s, "\x1b\n\r\u202e") || !strings.Contains(s, "Blue 33") {
-		t.Fatalf("unsafe text: %q", s)
+	if describe(m.rows[32].change.Slot) != "Blue 33" {
+		t.Fatal("untrusted name changed")
 	}
 	if m.rows[2].change.Action != 0 || m.roots != 5 || m.pins != 2 {
 		t.Fatal("wrong owner, availability or counts")
@@ -42,15 +44,103 @@ func TestSparseAndSafe(t *testing.T) {
 	}
 }
 
-func TestSafeUTF8Boundary(t *testing.T) {
-	prefix := strings.Repeat("a", 38)
-	for _, tc := range []struct{ input, want string }{
-		{prefix + "éx", `"` + prefix + `\u00e9"...`},
-		{prefix + "€x", `"` + prefix + `"...`},
-		{prefix + "\x1b\nX", `"` + prefix + `\x1b\n"...`},
+func TestLabelsSanitize(t *testing.T) {
+	for _, s := range []string{"Boreal", "✓ Safe", "  Alpha  "} {
+		if safeLabel(s) != strings.TrimSpace(s) {
+			t.Fatal(s)
+		}
+	}
+	for _, s := range []string{"x\x1b[2J", "x\n", "x\r", "x\u202e", "x\t", "x\u0301", "x\ufeff", "x\ufffd", string([]byte{0xff}), " \t"} {
+		if safeLabel(s) != "" {
+			t.Fatalf("accepted unsafe label %q", s)
+		}
+	}
+	v := fixture()
+	v.Labels = map[string]string{"target": "Σ", "other": "ς", "big": "LOCKED"}
+	m, err := makeMenu(v)
+	if err != nil || len(m.names) != 0 {
+		t.Fatalf("labels %+v: %v", m.names, err)
+	}
+}
+
+func TestGridFrame(t *testing.T) {
+	v := fixture()
+	v.Labels = map[string]string{"target": "Atlas", "other": "Boreal\x1b[2J", "big": strings.Repeat("界", 40)}
+	f := &fakeTTY{width: 52, height: 12, keys: []string{"\x1b"}}
+	if got, err := Choose(f, v); err != nil || got != (badges.Change{}) {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	sgr := regexp.MustCompile(`\x1b\[38;2;[0-9]+;[0-9]+;[0-9]+m([■▲◆▮]|[0-9]+)\x1b\[0m`)
+	body := strings.TrimPrefix(f.output.String(), "\x1b[H\x1b[2J")
+	lines := strings.Split(body, "\r\n")
+	if len(lines) != 10 || strings.Count(body, "Atlas") != 1 || !strings.Contains(lines[0], "Pinned") {
+		t.Fatalf("bad page: %q", lines)
+	}
+	for i, line := range lines[2:6] {
+		marks := sgr.FindAllStringSubmatch(line, -1)
+		if len(marks) != 8 {
+			t.Fatalf("row %d: %q", i, line)
+		}
+		for j, mark := range marks {
+			if mark[0] != colored(i*8+j+1) || mark[1] != []string{"■", "▲", "◆", "▮"}[i] {
+				t.Fatalf("cell %d,%d: %q", i, j, mark)
+			}
+		}
+	}
+	plain := sgr.ReplaceAllString(body, "$1")
+	if strings.ContainsRune(plain, '\x1b') || !strings.Contains(plain, "[■]") ||
+		lines[6] != "Pink square · Current" || strings.Count(plain, "[") != 1 {
+		t.Fatalf("bad selection or escape: %q", plain)
+	}
+	t.Log("\n" + strings.ReplaceAll(plain, "\r\n", "\n"))
+
+	for _, tc := range []struct{ key, detail string }{
+		{"\x1b[F", strconv.Itoa(math.MaxInt) + " · Swap with big"},
+		{"\x1b[6~", "Blue 33 · Available"},
+		{"\x1b[D", "Yellow square · Available"},
 	} {
-		if got := safe(tc.input); got != tc.want {
-			t.Errorf("safe(%q) = %q; want %q", tc.input, got, tc.want)
+		f = &fakeTTY{width: 52, height: 12, keys: []string{tc.key, "\x1b"}}
+		if _, err := Choose(f, v); err != nil || !strings.Contains(f.output.String(), tc.detail) {
+			t.Fatalf("key %q: %v, %q", tc.key, err, f.output.String())
+		}
+	}
+	// The selected foreign row must show the right status without throwing
+	// control bytes or a wide, overlong label at the terminal.
+	f = &fakeTTY{width: 52, height: 12, keys: []string{"\x1b[H", "\x1b[C", "\x1b[C", "\x1b"}}
+	if _, err := Choose(f, v); err != nil || !strings.Contains(f.output.String(), "Green square · Swap with other") ||
+		!strings.Contains(f.output.String(), "Orange square · Pinned by locked") || strings.Contains(f.output.String(), "Boreal") {
+		t.Fatalf("unsafe or wrong label: %v; %q", err, f.output.String())
+	}
+}
+
+func TestOpensOnSparseCurrent(t *testing.T) {
+	v := fixture()
+	v.Target = "big"
+	f := &fakeTTY{width: 52, height: 12, keys: []string{"\r"}}
+	got, err := Choose(f, v)
+	if want := (badges.Change{Action: badges.Pin, Target: "big", Slot: math.MaxInt}); err != nil || got != want ||
+		!strings.Contains(f.output.String(), "["+colored(math.MaxInt)+"]") ||
+		!strings.Contains(f.output.String(), describe(math.MaxInt)+" · Current") {
+		t.Fatalf("got %+v (%v): %q", got, err, f.output.String())
+	}
+}
+
+func TestGridMovement(t *testing.T) {
+	for _, tc := range []struct {
+		key                 string
+		from, action, to, a int
+	}{
+		{"D", 8, -1, 8, -1}, {"C", 7, -1, 7, -1},
+		{"A", 5, -1, 5, -1}, {"B", 5, -1, 13, -1},
+		{"B", 27, -1, 27, 0}, {"B", 27, 0, 27, 1},
+		{"A", 27, 1, 27, 0}, {"A", 27, 0, 27, -1},
+		{"6~", 27, 0, 32, -1}, {"6~", 37, -1, 40, -1},
+		{"5~", 41, -1, 32, -1}, {"5~", 33, -1, 0, -1},
+		{"B", 39, -1, 39, 0}, {"B", 43, -1, 44, -1},
+		{"C", 44, -1, 44, -1}, {"H", 44, -1, 0, -1}, {"F", 0, -1, 44, -1},
+	} {
+		if cursor, action := move("\x1b["+tc.key, tc.from, tc.action, 45, 2); cursor != tc.to || action != tc.a {
+			t.Errorf("%+v: got (%d,%d)", tc, cursor, action)
 		}
 	}
 }
@@ -105,15 +195,15 @@ func TestChoices(t *testing.T) {
 		want badges.Change
 		rest int
 	}{
-		{"pin", []string{"\r", "\r"}, badges.Change{Action: badges.Pin, Target: "target", Slot: 1}, 1},
-		{"free", []string{"\x1b[6~", "\x1b[5~", "\x1b[B", "\x1b[B", "\x1b[B", "\r"}, badges.Change{Action: badges.Pin, Target: "target", Slot: 4}, 0},
-		{"swap", []string{"\x1b[B", "\r", "resize", "y", "y"}, badges.Change{Action: badges.Swap, Target: "target", Slot: 2, Confirmed: true}, 1},
-		{"swap defaults to cancel", []string{"\x1b[B", "\r", "\r", "y"}, badges.Change{}, 1},
-		{"other pin unavailable", []string{"\x1b[B", "\x1b[B", "\r", "\x1b"}, badges.Change{}, 0},
-		{"unpin", []string{"\x1b[F", "\x1b[A", "\x1b[A", "\r"}, badges.Change{Action: badges.Unpin, Target: "target"}, 0},
-		{"reset", []string{"\x1b[F", "\x1b[A", "\r", "R", "E", "S", "E", "T", "\r", "\r"}, badges.Change{Action: badges.Reset, Confirmed: true}, 1},
-		{"reset incomplete", []string{"\x1b[F", "\x1b[A", "\r", "R", "\r"}, badges.Change{}, 0},
-		{"reset paste refused", []string{"\x1b[F", "\x1b[A", "\r", "RESET\r"}, badges.Change{}, 0},
+		{"pin current", []string{"\r", "\r"}, badges.Change{Action: badges.Pin, Target: "target", Slot: 6}, 1},
+		{"free", []string{"\x1b[6~", "\r"}, badges.Change{Action: badges.Pin, Target: "target", Slot: 33}, 0},
+		{"swap", []string{"\x1b[H", "\x1b[C", "\r", "resize", "y", "y"}, badges.Change{Action: badges.Swap, Target: "target", Slot: 2, Confirmed: true}, 1},
+		{"swap defaults to cancel", []string{"\x1b[H", "\x1b[C", "\r", "\r", "y"}, badges.Change{}, 1},
+		{"other pin unavailable", []string{"\x1b[H", "\x1b[C", "\x1b[C", "\r", "\x1b"}, badges.Change{}, 0},
+		{"unpin", []string{"\x1b[F", "\x1b[B", "\r"}, badges.Change{Action: badges.Unpin, Target: "target"}, 0},
+		{"reset", []string{"\x1b[F", "\x1b[B", "\x1b[B", "\r", "R", "E", "S", "E", "T", "\r", "\r"}, badges.Change{Action: badges.Reset, Confirmed: true}, 1},
+		{"reset incomplete", []string{"\x1b[F", "\x1b[B", "\x1b[B", "\r", "R", "\r"}, badges.Change{}, 0},
+		{"reset paste refused", []string{"\x1b[F", "\x1b[B", "\x1b[B", "\r", "RESET\r"}, badges.Change{}, 0},
 		{"home and escape", []string{"\x1b[F", "\x1b[H", "\x1b"}, badges.Change{}, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -128,7 +218,7 @@ func TestChoices(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if !strings.Contains(f.output.String(), "Any viewer") || strings.Contains(f.output.String(), "opaque") {
+			if !strings.Contains(f.output.String(), "Anyone can confirm") || strings.Contains(f.output.String(), "opaque") {
 				t.Fatal("warning missing or opaque session leaked")
 			}
 			if got.Action == badges.Reset && !strings.Contains(f.output.String(), "Roots: 4 / Pins: 2") {
@@ -175,7 +265,7 @@ func TestTerminalFailures(t *testing.T) {
 			t.Fatalf("choice %+v, error %v, restored %d", got, err, f.restored)
 		}
 	}
-	f := &fakeTTY{width: 80, height: 15, keys: []string{"\x1b[F", "\x1b[A", "\r", "R"}}
+	f := &fakeTTY{width: 80, height: 15, keys: []string{"\x1b[F", "\x1b[B", "\x1b[B", "\r", "R"}}
 	if got, err := Choose(f, fixture()); err != nil || got.Action != 0 || f.restored != 1 {
 		t.Fatalf("EOF: got %+v, %v", got, err)
 	}

@@ -25,7 +25,7 @@ func (t *attemptTTY) ReadKey() (string, error) {
 }
 
 func TestPopupMetadataRPCAttempts(t *testing.T) {
-	const down = "\x1b[B"
+	const down, right, home, end = "\x1b[B", "\x1b[C", "\x1b[H", "\x1b[F"
 	const swap = "Swap with another automatic assignment?"
 	const reset = "Type RESET, then Enter. Esc cancels."
 	for _, tc := range []struct {
@@ -34,12 +34,12 @@ func TestPopupMetadataRPCAttempts(t *testing.T) {
 		busy, positive bool
 	}{
 		{"Esc list", "Arrows / PgUp / PgDn / Home / End / Enter / Esc", []string{"\x1b"}, false, false},
-		{"Esc swap confirmation", swap, []string{down, "\r", "\x1b"}, false, false},
-		{"Esc reset confirmation", reset, []string{"\x1b[F", "\x1b[A", "\r", "\x1b"}, false, false},
-		{"decline swap", swap, []string{down, "\r", "n"}, false, false},
-		{"decline reset", reset, []string{"\x1b[F", "\x1b[A", "\r", "R", "\r"}, false, false},
+		{"Esc swap confirmation", swap, []string{home, right, "\r", "\x1b"}, false, false},
+		{"Esc reset confirmation", reset, []string{end, down, down, "\r", "\x1b"}, false, false},
+		{"decline swap", swap, []string{home, right, "\r", "n"}, false, false},
+		{"decline reset", reset, []string{end, down, down, "\r", "R", "\r"}, false, false},
 		{"busy Action", "", nil, true, false},
-		{"positive Pin", "Change Badge", []string{"\r"}, false, true},
+		{"positive Pin", "Blue square · Available", []string{home, "\r"}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := popupFixture(t)

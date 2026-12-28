@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -19,7 +20,10 @@ var popupReset = badges.Change{Action: badges.Reset, Confirmed: true}
 func popupFixture(t *testing.T) (*testAPI, PopupBinding) {
 	t.Helper()
 	a := resetFixture()
+	a.ws[0]["label"] = "Boreal"
 	a.ws[0]["tokens"] = tokens{stateKey: "2:auto", "wsb_02": "■"}
+	a.ws[1]["tokens"].(tokens)["wsb_06"] = "■"
+	a.ps[0]["tokens"] = tokens{"wsb_06": "■"}
 	a.ps[2]["tokens"] = tokens{"wsb_02": "■"}
 	a.focus = PopupTarget{"child", "child:t1", "pc"}
 	socket := a.serve(t)["HERDR_SOCKET_PATH"]
@@ -37,10 +41,32 @@ func openPicker(t *testing.T, b PopupBinding) *PopupSession {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if v.Labels["b"] != "Boreal" || len(v.Labels) != 1 {
+		t.Fatalf("display-only labels: %+v", v.Labels)
+	}
 	if v.Target != "a" || v.Snapshot.Workspaces["a"].Assignment != (badges.Assignment{Slot: 6, Mode: badges.Pinned}) || v.Snapshot.Workspaces["child"].State != badges.NonRoot {
 		t.Fatalf("unexpected view: %+v", v)
 	}
 	return p
+}
+
+func TestPopupLabelDisplayOnly(t *testing.T) {
+	a, b := popupFixture(t)
+	_, firstView, err := OpenPopup(context.Background(), b.Socket, b, b.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	label := "\x1b[2J\nx\u202e"
+	a.mu.Lock()
+	a.ws[0]["label"] = label
+	a.ws[1]["label"] = []string{"malformed optional label"}
+	a.mu.Unlock()
+	_, second, err := OpenPopup(context.Background(), b.Socket, b, b.Target)
+	if err != nil || second.Labels["b"] != label || firstView.Labels["b"] != "Boreal" || len(second.Labels) != 1 || !reflect.DeepEqual(second.Snapshot, firstView.Snapshot) {
+		t.Fatalf("labels %v: %v", second.Labels, err)
+	}
+	a.check(t, 0, -1, stateKey, "2:auto")
+	refreshJournal(t, a)
 }
 
 func TestPopupCommitChoices(t *testing.T) {
@@ -58,11 +84,6 @@ func TestPopupCommitChoices(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := popupFixture(t)
-			// Start with a visible root marker so the unchanged Pin is a real no-op.
-			a.mu.Lock()
-			a.ws[1]["tokens"].(tokens)["wsb_06"] = "■"
-			a.ps[0]["tokens"] = tokens{"wsb_06": "■"}
-			a.mu.Unlock()
 			p := openPicker(t, b)
 			lockName := filepath.Join(filepath.Dir(b.Socket), "wsb-*.lock")
 			if files, err := filepath.Glob(lockName); err != nil || len(files) != 0 {

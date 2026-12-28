@@ -32,6 +32,7 @@ func lookup(m map[string]string) func(string) string {
 type wireTTY struct {
 	entered, restored             bool
 	key                           string
+	keys                          []string
 	readErr, writeErr, restoreErr error
 	cancel                        func()
 }
@@ -46,8 +47,18 @@ func (t *wireTTY) Enter() (func() error, error) {
 		return t.restoreErr
 	}, nil
 }
-func (t *wireTTY) Size() (int, int, error)  { return 80, 20, nil }
-func (t *wireTTY) ReadKey() (string, error) { return t.key, t.readErr }
+func (t *wireTTY) Size() (int, int, error) { return 80, 20, nil }
+func (t *wireTTY) ReadKey() (string, error) {
+	if len(t.keys) > 0 {
+		key := t.keys[0]
+		t.keys = t.keys[1:]
+		return key, nil
+	}
+	if t.key == "" && t.readErr == nil {
+		return "", io.EOF
+	}
+	return t.key, t.readErr
+}
 func (t *wireTTY) Write(p []byte) (int, error) {
 	if t.writeErr != nil {
 		return 0, t.writeErr
@@ -160,10 +171,10 @@ func TestRunPickerRejectsMismatchAndCancels(t *testing.T) {
 			case "output failure":
 				tty.writeErr = errors.New("write failed")
 			case "restore failure":
-				tty.key = "\r"
+				tty.keys = []string{"\x1b[H", "\r"}
 				tty.restoreErr = errors.New("restore failed")
 			case "cancel during restore":
-				tty.key = "\r"
+				tty.keys = []string{"\x1b[H", "\r"}
 				tty.cancel = cancel
 			case "wrong popup role":
 				env["HERDR_PLUGIN_ACTION_ID"] = popupAction
@@ -238,7 +249,7 @@ func TestChangeBadgeToPickerCommit(t *testing.T) {
 	a.mu.Unlock()
 	env := pickerEnv(b, true)
 	env[popupEnv] = received
-	tty := wireTTY{key: "\r"} // Slot 1 is free; Enter pins the original root, not its linked Space.
+	tty := wireTTY{keys: []string{"\x1b[H", "\r"}} // Pin free slot 1 on the root, not the linked Space.
 	if err := RunPicker(context.Background(), lookup(env), &tty); err != nil || !tty.restored {
 		t.Fatalf("commit: %v restored=%t", err, tty.restored)
 	}

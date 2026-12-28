@@ -53,9 +53,10 @@ func sameTree(a, b *worktree) bool {
 }
 
 type space struct {
-	ID     string    `json:"workspace_id"`
-	Count  *int      `json:"pane_count"`
-	Tree   *worktree `json:"worktree"`
+	Label  json.RawMessage `json:"label"` // Optional display-only data; never compared or sent.
+	ID     string          `json:"workspace_id"`
+	Count  *int            `json:"pane_count"`
+	Tree   *worktree       `json:"worktree"`
 	Tokens tokens
 }
 type pane struct {
