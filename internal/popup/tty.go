@@ -56,7 +56,7 @@ func Choose(t Terminal, v View) (choice badges.Change, err error) {
 		cols, height = min(cols, 120), min(height, 64)
 		const separator = " · "
 		lines := []string{m.name(m.target, cols-1-cells(separator+m.current)) + separator + m.current,
-			"Shared tab · Anyone can confirm"}
+			"Shared tab: other viewers can also confirm"}
 		switch pending.Action {
 		case badges.Swap:
 			r := m.rows[cursor]

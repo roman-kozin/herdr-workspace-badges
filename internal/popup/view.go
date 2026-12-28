@@ -35,8 +35,8 @@ type menu struct {
 }
 
 type menuAction struct {
-	label  string
-	change badges.Change
+	label, detail string
+	change        badges.Change
 }
 
 const (
@@ -117,10 +117,14 @@ func makeMenu(v View) (menu, error) {
 	for _, slot := range extra {
 		add(slot)
 	}
-	if !pending && target.Assignment.Mode == badges.Pinned {
-		m.actions = append(m.actions, menuAction{label: "Unpin", change: badges.Change{Action: badges.Unpin, Target: v.Target}})
+	unpin := menuAction{label: "Unpin current badge", detail: "Already automatic; nothing to unpin"}
+	if pending {
+		unpin.detail = "Unpin unavailable until badges are assigned"
+	} else if target.Assignment.Mode == badges.Pinned {
+		unpin.detail = "Keep badge; return to automatic"
+		unpin.change = badges.Change{Action: badges.Unpin, Target: v.Target}
 	}
-	m.actions = append(m.actions, menuAction{label: "Reset all…", change: badges.Change{Action: badges.Reset}})
+	m.actions = []menuAction{unpin, {label: "Reset session badges…", detail: "Reassign all; remove all pins", change: badges.Change{Action: badges.Reset}}}
 	return m, nil
 }
 
@@ -271,10 +275,16 @@ func move(key string, cursor, action, count, actions int) (int, int) {
 		return min(cursor+cols, end-1), -1
 	case "\x1b[C", "\x1bOC":
 		if action < 0 {
+			if cursor == end-1 && end < count {
+				return end, -1
+			}
 			return min(cursor+1, row+cols-1, end-1), -1
 		}
 	case "\x1b[D", "\x1bOD":
 		if action < 0 {
+			if cursor == start && start > 0 {
+				return start - 1, -1
+			}
 			return max(row, cursor-1), -1
 		}
 	case "\x1b[5~":
@@ -325,14 +335,21 @@ func (m menu) grid(cursor, action, width int) []string {
 		}
 		lines = append(lines, detail)
 	}
+	if action >= 0 {
+		lines = append(lines, m.actions[action].detail)
+	}
 	for i, a := range m.actions {
-		label := " " + a.label
+		prefix := "  - "
 		if i == action {
-			label = "[" + a.label + "]"
+			prefix = "  > "
+		}
+		label := prefix + a.label
+		if a.change.Action == 0 {
+			label += " (disabled)"
 		}
 		lines = append(lines, label)
 	}
-	return append(lines, "Arrows / PgUp / PgDn / Home / End / Enter / Esc")
+	return append(lines, "↑↓←→ Move   Enter Select   Esc Close")
 }
 
 func (m menu) resetPrompt() []string {

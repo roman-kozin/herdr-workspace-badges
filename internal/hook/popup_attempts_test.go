@@ -29,23 +29,29 @@ func TestPopupMetadataRPCAttempts(t *testing.T) {
 	const swap = "Swap with another automatic assignment?"
 	const reset = "Type RESET, then Enter. Esc cancels."
 	for _, tc := range []struct {
-		name, prompt   string
-		keys           []string
-		busy, positive bool
+		name, prompt         string
+		keys                 []string
+		busy, positive, auto bool
 	}{
-		{"Esc list", "Arrows / PgUp / PgDn / Home / End / Enter / Esc", []string{"\x1b"}, false, false},
-		{"Esc swap confirmation", swap, []string{home, right, "\r", "\x1b"}, false, false},
-		{"Esc reset confirmation", reset, []string{end, down, down, "\r", "\x1b"}, false, false},
-		{"decline swap", swap, []string{home, right, "\r", "n"}, false, false},
-		{"decline reset", reset, []string{end, down, down, "\r", "R", "\r"}, false, false},
-		{"busy Action", "", nil, true, false},
-		{"positive Pin", "Blue square · Available", []string{home, "\r"}, false, true},
+		{"Esc list", "↑↓←→ Move   Enter Select   Esc Close", []string{"\x1b"}, false, false, false},
+		{"focus Unpin then Esc", "Keep badge; return to automatic", []string{end, down, "\x1b"}, false, false, false},
+		{"focus Reset then Esc", "Reassign all; remove all pins", []string{end, down, down, "\x1b"}, false, false, false},
+		{"disabled Unpin", "Already automatic; nothing to unpin", []string{end, down, "\r", "\x1b"}, false, false, true},
+		{"Esc swap confirmation", swap, []string{home, right, "\r", "\x1b"}, false, false, false},
+		{"Esc reset confirmation", reset, []string{end, down, down, "\r", "\x1b"}, false, false, false},
+		{"decline swap", swap, []string{home, right, "\r", "n"}, false, false, false},
+		{"decline reset", reset, []string{end, down, down, "\r", "R", "\r"}, false, false, false},
+		{"busy Action", "", nil, true, false, false},
+		{"positive Pin", "Blue square · Available", []string{home, "\r"}, false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := popupFixture(t)
 			attempts, opens := 0, 0
 			// The fake Unix API intercepts the decoded request before selecting a reply.
 			a.mu.Lock()
+			if tc.auto {
+				a.ws[1]["tokens"].(tokens)[stateKey] = "6:auto"
+			}
 			a.intercept = func(_ *testAPI, method string, _ obj) (any, bool) {
 				switch method {
 				case "workspace.report_metadata", "pane.report_metadata":

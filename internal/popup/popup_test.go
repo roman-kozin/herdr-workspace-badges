@@ -76,6 +76,10 @@ func TestGridFrame(t *testing.T) {
 	if len(lines) != 10 || strings.Count(body, "Atlas") != 1 || !strings.Contains(lines[0], "Pinned") {
 		t.Fatalf("bad page: %q", lines)
 	}
+	if lines[1] != "Shared tab: other viewers can also confirm" || lines[9] != "↑↓←→ Move   Enter Select   Esc Close" ||
+		lines[7] != "  - Unpin current badge" || lines[8] != "  - Reset session badges…" {
+		t.Fatalf("bad help or action rows: %q", lines)
+	}
 	for i, line := range lines[2:6] {
 		marks := sgr.FindAllStringSubmatch(line, -1)
 		if len(marks) != 8 {
@@ -137,10 +141,72 @@ func TestGridMovement(t *testing.T) {
 		{"6~", 27, 0, 32, -1}, {"6~", 37, -1, 40, -1},
 		{"5~", 41, -1, 32, -1}, {"5~", 33, -1, 0, -1},
 		{"B", 39, -1, 39, 0}, {"B", 43, -1, 44, -1},
+		{"C", 31, -1, 32, -1}, {"D", 32, -1, 31, -1},
+		{"C", 39, -1, 40, -1}, {"D", 40, -1, 39, -1},
 		{"C", 44, -1, 44, -1}, {"H", 44, -1, 0, -1}, {"F", 0, -1, 44, -1},
 	} {
 		if cursor, action := move("\x1b["+tc.key, tc.from, tc.action, 45, 2); cursor != tc.to || action != tc.a {
 			t.Errorf("%+v: got (%d,%d)", tc, cursor, action)
+		}
+	}
+}
+
+func TestArrowReachability(t *testing.T) {
+	v := fixture()
+	for i := range 11 {
+		v.Snapshot.Workspaces[strconv.Itoa(i)] = badges.Workspace{State: badges.AssignedRoot,
+			Assignment: badges.Assignment{Slot: 40 + i*11, Mode: badges.Auto}}
+	}
+	m, err := makeMenu(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.rows) != 45 || m.rows[44].change.Slot != math.MaxInt {
+		t.Fatal("expected multiple sparse pages and a partial row ending at MaxInt")
+	}
+	type focus struct{ cursor, action int }
+	for start := range m.rows {
+		queue := []focus{{start, -1}}
+		seen := map[focus]bool{queue[0]: true}
+		for len(queue) > 0 {
+			at := queue[0]
+			queue = queue[1:]
+			for _, key := range []string{"\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"} {
+				c, a := move(key, at.cursor, at.action, len(m.rows), len(m.actions))
+				if c < 0 || c >= len(m.rows) || a < -1 || a >= len(m.actions) {
+					t.Fatalf("phantom position: %d, %d", c, a)
+				}
+				if next := (focus{c, a}); !seen[next] {
+					seen[next] = true
+					queue = append(queue, next)
+				}
+			}
+		}
+		for i := range m.rows {
+			if !seen[focus{i, -1}] {
+				t.Fatalf("from slot %d cannot reach %d by arrows", m.rows[start].change.Slot, m.rows[i].change.Slot)
+			}
+		}
+	}
+}
+
+func TestActionHelpAtMinimumSize(t *testing.T) {
+	v := fixture()
+	v.Target = "other"
+	f := &fakeTTY{width: 52, height: 12, keys: []string{"\x1b[F", "\x1b[B", "\r", "\x1b[B", "\r", "\x1b"}}
+	if got, err := Choose(f, v); err != nil || got != (badges.Change{}) || f.restored != 1 || len(f.keys) != 0 {
+		t.Fatalf("got %+v (%v): %q", got, err, f.output.String())
+	}
+	for _, text := range []string{"  > Unpin current badge (disabled)", "Already automatic; nothing to unpin",
+		"  > Reset session badges…", "Reassign all; remove all pins", "Reset all badges in this session?",
+		"Roots: 4 / Pins: 2", "All pins in this session will be removed.", "Type RESET, then Enter. Esc cancels."} {
+		if !strings.Contains(f.output.String(), text) {
+			t.Errorf("missing %q", text)
+		}
+	}
+	for _, image := range strings.Split(f.output.String(), "\x1b[H\x1b[2J")[1:] {
+		if lines := strings.Split(image, "\r\n"); len(lines) > 11 {
+			t.Fatalf("too many rows: %q", lines)
 		}
 	}
 }
@@ -218,7 +284,7 @@ func TestChoices(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if !strings.Contains(f.output.String(), "Anyone can confirm") || strings.Contains(f.output.String(), "opaque") {
+			if !strings.Contains(f.output.String(), "Shared tab: other viewers can also confirm") || strings.Contains(f.output.String(), "opaque") {
 				t.Fatal("warning missing or opaque session leaked")
 			}
 			if got.Action == badges.Reset && !strings.Contains(f.output.String(), "Roots: 4 / Pins: 2") {
