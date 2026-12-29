@@ -1,5 +1,6 @@
 """Offline manual launcher checks; no Herdr, Go, TTY or sockets."""
 
+import hashlib
 import tempfile
 import tomllib  # pyright: ignore[reportMissingImports] — launcher requires Python 3.11+
 import unittest
@@ -10,6 +11,16 @@ import manual_popup as manual
 
 
 class ManualTests(unittest.TestCase):
+    def test_private_config_only_prepends_onboarding_opt_out(self):
+        config = manual.config_text().encode('ascii')
+        line, _, original = config.partition(b'\n')
+        self.assertEqual(line, b'onboarding = false')
+        self.assertIs(tomllib.loads(config.decode('ascii'))['onboarding'], False)
+        self.assertNotIn('onboarding', tomllib.loads(original.decode('ascii')))
+        # SHA-256 of the generated synthetic fixture before the opt-out.
+        self.assertEqual(hashlib.sha256(original).hexdigest(),
+                         'cd3dae827f7916664f3c7b8b151ab3af46a30e37b769643059b5991de87c2eb9')
+
     def test_config_preserves_standard_rows_after_markers(self):
         config = tomllib.loads(manual.config_text())
         self.assertEqual(config['terminal']['default_shell'], '/bin/sh')

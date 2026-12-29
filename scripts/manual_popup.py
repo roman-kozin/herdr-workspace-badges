@@ -42,7 +42,7 @@ def require_unchanged(condition, message, *, postcheck_role=None):
 def config_text():
     markers = ', '.join(f'{{ token = "$wsb_{i:02}", fg = "{color}" }}'
                         for i, color in enumerate(CONTRAST, 1))
-    return popup.CONFIG + f'''
+    return 'onboarding = false\n' + popup.CONFIG + f'''
 [ui.sidebar.spaces]
 rows = [["state_icon", {markers}, "workspace"], ["branch", "git_status"]]
 [ui.sidebar.agents]
