@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
+	"io/fs"
 	"os/exec"
 
 	"github.com/roman-kozin/herdr-workspace-badges/internal/hook"
@@ -56,7 +56,7 @@ func runManualConfig(in io.Reader, out io.Writer, tty func() bool, env func(stri
 
 func showPreview(out io.Writer, command, path string, lines []string, changed bool) error {
 	fail := func(err error) error {
-		return fmt.Errorf("%s could not display the preview; no config written: %w", command, err)
+		return fmt.Errorf("%s could not display the preview; no config written: %w", command, setup.QuotedCause(err))
 	}
 	if _, err := fmt.Fprintf(out, "Target config: %q\n", path); err != nil {
 		return fail(err)
@@ -85,7 +85,7 @@ func showPreview(out io.Writer, command, path string, lines []string, changed bo
 
 func showPrompt(out io.Writer, command string) error {
 	if _, err := fmt.Fprintln(out, "Type YES to apply; anything else cancels; no config written:"); err != nil {
-		return fmt.Errorf("%s could not display the confirmation prompt; no config written: %w", command, err)
+		return fmt.Errorf("%s could not display the confirmation prompt; no config written: %w", command, setup.QuotedCause(err))
 	}
 	return nil
 }
@@ -113,24 +113,17 @@ func runConfigCommand(in io.Reader, out io.Writer, tty func() bool, env func(str
 	if err != nil {
 		return err
 	}
-	previewInfo, statErr := os.Lstat(path)
-	var data []byte
-	readErr := statErr
-	if statErr == nil {
-		if !previewInfo.Mode().IsRegular() {
-			return setup.ErrUnsafePath
-		}
-		data, readErr = os.ReadFile(path)
-		if os.IsNotExist(readErr) {
-			return setup.ErrDrift
-		}
+	target, err := setup.ResolveConfig(path)
+	if err != nil {
+		return err
 	}
+	data, previewInfo, readErr := target.Read(ops)
 	mode := setup.ModeResetup
 	if command == "setup" {
 		mode = setup.ModeSetup
 	}
 	creating := false
-	if os.IsNotExist(readErr) {
+	if errors.Is(readErr, fs.ErrNotExist) && !errors.Is(readErr, setup.ErrDrift) && !errors.Is(readErr, setup.ErrGuardLost) {
 		if command != "setup" {
 			return fmt.Errorf("%s found no config file %q; only setup creates one; review the target directory manually before creating it", command, path)
 		}
@@ -151,7 +144,7 @@ func runConfigCommand(in io.Reader, out io.Writer, tty func() bool, env func(str
 	}
 	if command == "setup" {
 		if err := preflight(socket); err != nil {
-			return fmt.Errorf("setup preflight failed; no config written: %w", err)
+			return fmt.Errorf("setup preflight failed; no config written: %w", setup.QuotedCause(err))
 		}
 	}
 	if changed {
@@ -164,25 +157,25 @@ func runConfigCommand(in io.Reader, out io.Writer, tty func() bool, env func(str
 	}
 	if command == "setup" {
 		if err := preflight(socket); err != nil {
-			return fmt.Errorf("setup re-preflight failed; no config written: %w", err)
+			return fmt.Errorf("setup re-preflight failed; no config written: %w", setup.QuotedCause(err))
 		}
 	}
 	var result setup.Result
 	if creating {
-		result, err = setup.ApplyCreate(path, candidate, ops)
+		result, err = target.ApplyCreate(candidate, ops)
 	} else {
-		result, err = setup.Apply(path, previewInfo, data, ops, mode)
+		result, err = target.Apply(previewInfo, data, ops, mode)
 	}
 	if err != nil {
 		return err
 	}
 	if result.NoOp {
 		if _, err := fmt.Fprintln(out, command+": no changes needed."); err != nil {
-			return fmt.Errorf("%s: no config written; result output failed: %w", command, err)
+			return fmt.Errorf("%s: no config written; result output failed: %w", command, setup.QuotedCause(err))
 		}
 	} else {
 		if _, err := fmt.Fprintln(out, command+": config updated."); err != nil {
-			return fmt.Errorf("%s: config step finished; result output failed: %w", command, err)
+			return fmt.Errorf("%s: config step finished; result output failed: %w", command, setup.QuotedCause(err))
 		}
 	}
 	if command == "setup" {
@@ -191,10 +184,10 @@ func runConfigCommand(in io.Reader, out io.Writer, tty func() bool, env func(str
 			tomlResult = "written"
 		}
 		if err := refresh(socket); err != nil {
-			return fmt.Errorf("%s: config %s but session refresh failed; run Refresh manually for the original session: %w", command, tomlResult, err)
+			return fmt.Errorf("%s: config %s but session refresh failed; run Refresh manually for the original session: %w", command, tomlResult, setup.QuotedCause(err))
 		}
 		if _, err := fmt.Fprintln(out, "setup: session refreshed."); err != nil {
-			return fmt.Errorf("setup: session refreshed; output failed: %w", err)
+			return fmt.Errorf("setup: session refreshed; output failed: %w", setup.QuotedCause(err))
 		}
 	}
 	return nil

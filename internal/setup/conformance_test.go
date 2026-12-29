@@ -60,7 +60,7 @@ func TestApplyCreateFailingValidatorWithSyncDirFailureRemovesOwnFile(t *testing.
 	}
 	ops := RealOps()
 	ops.SyncDir = func(string) error { return errors.New("injected syncdir failure") }
-	ops.Validate = func(string, []byte) error { return errors.New("injected validator failure") }
+	ops.Validate = validatorFlip(ValidateCandidate, 2)
 	_, err = ApplyCreate(path, candidate, ops)
 	if err == nil || !strings.Contains(err.Error(), "our own file removed") {
 		t.Fatalf("err=%v", err)
@@ -109,7 +109,7 @@ func TestRetentionErrorNamesTargetAndBackup(t *testing.T) {
 	realRead := ops.ReadFile
 	ops.ReadFile = func(p string) ([]byte, error) {
 		b, err := realRead(p)
-		if err == nil && p == path && !strings.Contains(string(b), "#123123") {
+		if err == nil && filepath.Base(p) == filepath.Base(path) && !strings.Contains(string(b), "#123123") {
 			return append(append([]byte{}, b...), 'x'), nil
 		}
 		return b, err
@@ -119,7 +119,11 @@ func TestRetentionErrorNamesTargetAndBackup(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, strconv.Quote(path)) || !strings.Contains(msg, "wsb-backup") {
+	physical, statErr := filepath.EvalSymlinks(path)
+	if statErr != nil {
+		t.Fatal(statErr)
+	}
+	if !strings.Contains(msg, strconv.Quote(physical)) || !strings.Contains(msg, "wsb-backup") {
 		t.Fatalf("retention error missing quoted target/backup: %s", msg)
 	}
 	if !strings.Contains(msg, "manual recovery") {

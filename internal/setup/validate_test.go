@@ -35,7 +35,11 @@ func nativeInput(t *testing.T, data []byte) string {
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	return path
+	physical, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return physical
 }
 
 func validateBytes(t *testing.T, v *NativeValidator, data []byte) error {
@@ -99,7 +103,11 @@ func TestNativeValidatorChecksExactPathAndPrivateCwd(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := &NativeValidator{bin: bin, trust: func(p string) (string, error) { return p, nil }}
-	if err := v.ValidatePath(configPath); err != nil {
+	physical, err := filepath.EvalSymlinks(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.ValidatePath(physical); err != nil {
 		t.Fatal(err)
 	}
 	envData, err := os.ReadFile(marker)
@@ -111,10 +119,6 @@ func TestNativeValidatorChecksExactPathAndPrivateCwd(t *testing.T) {
 		if strings.HasPrefix(line, "HERDR_CONFIG_PATH=") {
 			checked = strings.TrimPrefix(line, "HERDR_CONFIG_PATH=")
 		}
-	}
-	physical, err := filepath.EvalSymlinks(configPath)
-	if err != nil {
-		t.Fatal(err)
 	}
 	if checked != physical {
 		t.Fatalf("HERDR_CONFIG_PATH=%q, want exact physical path %q", checked, physical)

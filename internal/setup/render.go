@@ -50,6 +50,9 @@ var goldenStandardLayouts = map[string][][]string{
 // Ambiguous shapes, non-golden unmarked layouts and override keys without a
 // proven template are refused for manual repair rather than guessed.
 func Preview(original []byte, mode Mode) (candidate []byte, lines []string, err error) {
+	if len(original) > configLimit {
+		return nil, nil, ErrConfigSize
+	}
 	doc, err := parseDocument(original)
 	if err != nil {
 		return nil, nil, err
@@ -79,6 +82,9 @@ func Preview(original []byte, mode Mode) (candidate []byte, lines []string, err 
 	out, err := applySplices(doc.raw, edits)
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(out) > configLimit {
+		return nil, nil, ErrConfigSize
 	}
 	after, err := parseDocument([]byte(out))
 	if err != nil || len(after.sections) != len(plans) {

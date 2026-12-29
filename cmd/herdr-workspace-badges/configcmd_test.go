@@ -305,6 +305,47 @@ func TestRunConfigCommandSetupCreatesMissingFileAfterYes(t *testing.T) {
 	}
 }
 
+func TestConfigCommandQuotesFilesystemCauses(t *testing.T) {
+	for _, phase := range []string{"preview", "stage", "rename"} {
+		t.Run(phase, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config\n\x1b[31m.toml")
+			if err := os.WriteFile(path, fixtureConfigData(), 0600); err != nil {
+				t.Fatal(err)
+			}
+			env := func(key string) string {
+				if key == "HERDR_CONFIG_PATH" {
+					return path
+				}
+				return ""
+			}
+			ops := setup.RealOps()
+			pathErr := &os.PathError{Op: "injected\n", Path: path, Err: os.ErrPermission}
+			var cause error = pathErr
+			switch phase {
+			case "preview":
+				ops.ReadFile = func(string) ([]byte, error) { return nil, pathErr }
+			case "stage":
+				ops.CreateTempIn = func(string, string) (*os.File, error) { return nil, pathErr }
+			case "rename":
+				linkErr := &os.LinkError{Op: "rename", Old: path + ".staged", New: path, Err: os.ErrPermission}
+				cause = linkErr
+				ops.Rename = func(string, string) error { return linkErr }
+			}
+			var out strings.Builder
+			err := runConfigCommand(strings.NewReader("YES\n"), &out, func() bool { return true }, env, "resetup", nil, nil, ops)
+			if !errors.Is(err, os.ErrPermission) || !errors.Is(err, cause) {
+				t.Fatalf("original cause lost: %v", err)
+			}
+			if strings.ContainsAny(err.Error(), "\n\x1b") || !strings.Contains(err.Error(), fmt.Sprintf("%q", path)) {
+				t.Fatalf("unsafe or unhelpful diagnostic: %q", err)
+			}
+			if strings.Contains(out.String(), "\x1b") || phase != "preview" && !strings.Contains(out.String(), fmt.Sprintf("%q", path)) {
+				t.Fatalf("unsafe or missing preview: %q", out.String())
+			}
+		})
+	}
+}
+
 func TestRunConfigCommandEmptyFileIsManual(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "empty.toml")

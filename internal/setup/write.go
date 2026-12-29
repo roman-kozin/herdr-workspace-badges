@@ -3,8 +3,6 @@ package setup
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -19,58 +17,37 @@ var (
 	ErrBusyLock          = errors.New("config lock busy; another writer is active")
 	ErrDrift             = errors.New("config changed after preview; run setup again")
 	ErrUnsafePath        = errors.New("unsafe config path; manual repair required")
-	ErrRollbackHeld      = errors.New("publish validation failed; backup retained for manual recovery")
-	ErrPostValidateDrift = errors.New("published config changed after validation; backup retained for manual recovery")
+	ErrRollbackHeld      = errors.New("could not confirm a safe publish or rollback")
+	ErrPostValidateDrift = errors.New("published config or backup changed during or after validation")
 )
 
-// retentionError decorates a fail-closed retention sentinel with the safely
-// quoted target and preserved backup paths and a concrete manual step. It never
-// embeds configuration content.
-func retentionError(target, backup string, err error) error {
-	switch {
-	case errors.Is(err, ErrRollbackHeld):
-		return fmt.Errorf("%w: target %q; previous config preserved at %q; manual recovery: review the target, then copy the preserved backup back to it only if the review confirms it is correct", ErrRollbackHeld, target, backup)
-	case errors.Is(err, ErrPostValidateDrift):
-		return fmt.Errorf("%w: target %q; preserved backup %q; manual recovery: review the target and the preserved backup, then reconcile them by hand", ErrPostValidateDrift, target, backup)
-	}
-	return err
-}
-
-// Ops are the injectable filesystem boundaries of Apply. Validate receives
-// the exact physical path and the bytes expected at that path; production
-// wires the structural guard and native path validator separately.
+// Ops are the filesystem boundaries of the transaction. Validate receives a
+// physical path and the bytes expected at that path.
 type Ops struct {
 	Lstat        func(string) (os.FileInfo, error)
 	ReadFile     func(string) ([]byte, error)
 	CreateTempIn func(dir, pattern string) (*os.File, error)
 	MkdirTemp    func(dir, pattern string) (string, error)
 	Remove       func(string) error
-	Chmod        func(string, os.FileMode) error
+	Chmod        func(*os.File, os.FileMode) error
 	Rename       func(oldpath, newpath string) error
+	Link         func(oldpath, newpath string) error
 	Fsync        func(*os.File) error
 	SyncDir      func(string) error
 	Validate     func(path string, data []byte) error
 }
 
-// RealOps wires filesystem boundaries and the structural guard only. The
-// production CLI replaces Validate with the native path-aware validator.
 func RealOps() Ops {
 	return Ops{
-		Lstat:        os.Lstat,
-		ReadFile:     os.ReadFile,
-		CreateTempIn: os.CreateTemp,
-		MkdirTemp:    os.MkdirTemp,
-		Remove:       os.Remove,
-		Chmod:        os.Chmod,
-		Rename:       os.Rename,
-		Fsync:        func(f *os.File) error { return f.Sync() },
-		SyncDir:      syncDir,
-		Validate:     func(_ string, data []byte) error { return ValidateCandidate(data) },
+		Lstat: os.Lstat, ReadFile: readConfig, CreateTempIn: os.CreateTemp, MkdirTemp: os.MkdirTemp,
+		Remove: os.Remove, Chmod: (*os.File).Chmod, Rename: os.Rename, Link: os.Link,
+		Fsync: (*os.File).Sync, SyncDir: syncDir,
+		Validate: func(_ string, data []byte) error { return ValidateCandidate(data) },
 	}
 }
 
 func syncDir(dir string) error {
-	f, err := os.Open(dir)
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
@@ -78,10 +55,10 @@ func syncDir(dir string) error {
 	return f.Sync()
 }
 
-// ValidateCandidate rejects structurally broken sidebar TOML. Native
-// `herdr config check` invocation over HERDR_CONFIG_PATH remains a separate
-// integration decision; this guard never accepts unparseable input.
 func ValidateCandidate(data []byte) error {
+	if len(data) > configLimit {
+		return ErrConfigSize
+	}
 	for _, finding := range doctor.CheckTOML(data) {
 		switch finding.Cause {
 		case "invalid_toml", "invalid_shape":
@@ -93,339 +70,384 @@ func ValidateCandidate(data []byte) error {
 	return nil
 }
 
-// Result reports whether Apply performed any write.
+// Result reports whether the successful config step left the TOML unchanged.
 type Result struct{ NoOp bool }
 
-// ConfigPath resolves the documented precedence without touching defaults:
-// HERDR_CONFIG_PATH, then XDG_CONFIG_HOME/herdr/config.toml, then
-// HOME/.config/herdr/config.toml. Release binaries only; the debug -dev name
-// is deliberately not consulted here.
-func ConfigPath(lookup func(string) (string, bool)) (string, error) {
-	if path, ok := lookup("HERDR_CONFIG_PATH"); ok && path != "" {
-		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-			return "", ErrUnsafePath
-		}
-		return path, nil
-	}
-	if dir, ok := lookup("XDG_CONFIG_HOME"); ok && dir != "" {
-		return filepath.Join(dir, "herdr", "config.toml"), nil
-	}
-	if home, ok := lookup("HOME"); ok && home != "" {
-		return filepath.Join(home, ".config", "herdr", "config.toml"), nil
-	}
-	return "", ErrUnsafePath
+type transaction struct {
+	*Target
+	ops        Ops
+	lockValid  func() bool
+	lost       error
+	restoreDir directory
+	backupPath string
+	uncertain  bool // publication/rollback may have changed the target
 }
 
-// Apply executes the approved safe-write sequence against the previewed
-// original bytes: lock among our own writers, identity+bytes recheck, private
-// candidate in the same directory, exclusive 0600 backup, atomic publish with
-// fsync, post-publish validation and byte-exact rollback only while our own
-// bytes and inode still hold. Any refusal leaves zero changes.
-func Apply(path string, previewInfo os.FileInfo, original []byte, ops Ops, mode Mode) (Result, error) {
-	candidate, _, err := Preview(original, mode)
-	if err != nil {
-		return Result{}, err
+func (tx *transaction) check() error {
+	if tx.lost != nil {
+		return tx.lost
 	}
-	info, err := ops.Lstat(path)
-	if err != nil {
-		return Result{}, ErrDrift
+	tx.lost = tx.Target.check()
+	if tx.lost == nil && !tx.lockValid() {
+		tx.lost = fmt.Errorf("%w: lock %q changed", ErrGuardLost, filepath.Join(tx.dirs[0].path, "wsb-setup.lock"))
 	}
-	if err := guardFile(info); err != nil {
-		return Result{}, err
-	}
-	unchanged := func(info os.FileInfo) bool {
-		return guardFile(info) == nil && os.SameFile(previewInfo, info) && previewInfo.Mode() == info.Mode()
-	}
-	if !unchanged(info) {
-		return Result{}, ErrDrift
-	}
-	matchesPreview := func() bool {
-		current, readErr := ops.ReadFile(path)
-		info, statErr := ops.Lstat(path)
-		return readErr == nil && statErr == nil && unchanged(info) && bytes.Equal(current, original)
-	}
-	if bytes.Equal(candidate, original) {
-		if !matchesPreview() {
-			return Result{}, ErrDrift
+	if tx.lost == nil && tx.restoreDir.path != "" {
+		d := tx.restoreDir
+		info, err := os.Lstat(d.path)
+		if err != nil || !os.SameFile(d.info, info) || !ownedConfigDir(info) || info.Mode() != d.info.Mode() {
+			tx.lost = fmt.Errorf("%w: restore directory %q changed", ErrGuardLost, d.path)
 		}
-		// No-op still validates the configured bytes at the real target path;
-		// callers may Refresh.
-		if err := validatePath(path, info, original, ops); err != nil {
-			return Result{}, err
-		}
-		if !matchesPreview() {
-			return Result{}, ErrDrift
-		}
-		return Result{NoOp: true}, nil
 	}
-	unlock, err := lockConfig(filepath.Dir(path))
-	if err != nil {
-		return Result{}, err
-	}
-	defer unlock()
-	if !matchesPreview() {
-		return Result{}, ErrDrift
-	}
-	temp, err := ops.CreateTempIn(filepath.Dir(path), ".wsb-setup-*")
-	if err != nil {
-		return Result{}, err
-	}
-	tempPath := temp.Name()
-	cleanup := func() { os.Remove(tempPath) }
-	if _, err := temp.Write(candidate); err != nil {
-		temp.Close()
-		cleanup()
-		return Result{}, err
-	}
-	if err := ops.Chmod(tempPath, info.Mode().Perm()); err != nil {
-		temp.Close()
-		cleanup()
-		return Result{}, err
-	}
-	if err := ops.Fsync(temp); err != nil {
-		temp.Close()
-		cleanup()
-		return Result{}, err
-	}
-	temp.Close()
-	tempInfo, err := ops.Lstat(tempPath)
-	if err != nil {
-		cleanup()
-		return Result{}, err
-	}
-	if err := validatePath(tempPath, tempInfo, candidate, ops); err != nil {
-		cleanup()
-		return Result{}, err
-	}
-	backup, err := writeBackup(path, original, ops)
-	if err != nil {
-		cleanup()
-		return Result{}, err
-	}
-	backupInfo, err := ops.Lstat(backup)
-	if err != nil || guardFile(backupInfo) != nil || backupInfo.Mode().Perm() != 0600 {
-		_ = removeIfSame(backup, backupInfo, ops)
-		cleanup()
-		return Result{}, ErrUnsafePath
-	}
-	if err := ops.SyncDir(filepath.Dir(path)); err != nil {
-		_ = removeIfSame(backup, backupInfo, ops)
-		cleanup()
-		return Result{}, err
-	}
-	if !matchesPreview() || !matchesBackup(backup, backupInfo, original, ops) {
-		_ = removeIfSame(backup, backupInfo, ops)
-		cleanup()
-		return Result{}, ErrDrift
-	}
-	if err := ops.Rename(tempPath, path); err != nil {
-		_ = removeIfSame(backup, backupInfo, ops)
-		cleanup()
-		return Result{}, err
-	}
-	if err := ops.SyncDir(filepath.Dir(path)); err != nil {
-		res, rerr := rollback(path, backup, backupInfo, previewInfo.Mode().Perm(), original, tempInfo, candidate, ops)
-		return res, retentionError(path, backup, rerr)
-	}
-	published, statErr := ops.Lstat(path)
-	got, readErr := ops.ReadFile(path)
-	if statErr != nil || readErr != nil || !os.SameFile(tempInfo, published) || !equalBytes(got, candidate) {
-		return Result{}, retentionError(path, backup, ErrRollbackHeld)
-	}
-	if err := validatePath(path, tempInfo, candidate, ops); err != nil {
-		if errors.Is(err, ErrDrift) {
-			return Result{}, retentionError(path, backup, ErrPostValidateDrift)
-		}
-		res, rerr := rollback(path, backup, backupInfo, previewInfo.Mode().Perm(), original, tempInfo, candidate, ops)
-		return res, retentionError(path, backup, rerr)
-	}
-	published, statErr = ops.Lstat(path)
-	publishedBytes, readErr := ops.ReadFile(path)
-	if statErr != nil || readErr != nil || !os.SameFile(tempInfo, published) || guardFile(published) != nil ||
-		published.Mode().Perm() != info.Mode().Perm() || !equalBytes(publishedBytes, candidate) ||
-		!matchesBackup(backup, backupInfo, original, ops) {
-		return Result{}, retentionError(path, backup, ErrPostValidateDrift)
-	}
-	if !removeIfSame(backup, backupInfo, ops) {
-		return Result{}, retentionError(path, backup, ErrRollbackHeld)
-	}
-	return Result{}, nil
+	return tx.lost
 }
 
-func matchesFile(path string, info os.FileInfo, want []byte, ops Ops) bool {
-	current, err := ops.Lstat(path)
-	if err != nil || !os.SameFile(info, current) || guardFile(current) != nil {
-		return false
-	}
-	got, err := ops.ReadFile(path)
-	return err == nil && equalBytes(got, want)
-}
-
-func matchesBackup(path string, info os.FileInfo, original []byte, ops Ops) bool {
-	current, err := ops.Lstat(path)
-	return err == nil && os.SameFile(info, current) && guardFile(current) == nil &&
-		current.Mode().Perm() == 0600 && matchesFile(path, info, original, ops)
-}
-
-func matchesRestore(path string, info os.FileInfo, mode os.FileMode, original []byte, ops Ops) bool {
-	current, err := ops.Lstat(path)
-	if err != nil || !os.SameFile(info, current) || guardFile(current) != nil || current.Mode().Perm() != mode {
-		return false
-	}
-	got, err := ops.ReadFile(path)
-	return err == nil && equalBytes(got, original)
-}
-
-func validatePath(path string, info os.FileInfo, want []byte, ops Ops) error {
-	if !matchesFile(path, info, want, ops) {
-		return ErrDrift
-	}
-	physical, err := filepath.EvalSymlinks(path)
-	if err != nil || !filepath.IsAbs(physical) {
-		return ErrUnsafePath
-	}
-	physicalInfo, err := ops.Lstat(physical)
-	if err != nil || !os.SameFile(info, physicalInfo) {
-		return ErrUnsafePath
-	}
-	if err := ops.Validate(physical, want); err != nil {
+// shortcut: checks bracket syscalls, not atomic CAS against non-cooperating
+// same-UID writers; a stronger contract requires a different write protocol.
+func (tx *transaction) step(op func() error) error {
+	if err := tx.check(); err != nil {
 		return err
 	}
-	if !matchesFile(path, info, want, ops) {
+	return combine(QuotedCause(op()), tx.check())
+}
+
+func combine(first, second error) error {
+	if first == nil {
+		return second
+	}
+	if second == nil {
+		return first
+	}
+	return fmt.Errorf("%w; %w", first, second)
+}
+
+func (tx *transaction) finish(err *error) {
+	if check := tx.check(); !errors.Is(*err, ErrGuardLost) {
+		*err = combine(*err, check)
+	}
+	if tx.uncertain || tx.lost != nil {
+		if tx.backupPath == "" {
+			*err = fmt.Errorf("target %q: %w; manual recovery: inspect the target and any staged artifacts before retrying; no backup was created", tx.path, *err)
+		} else {
+			*err = fmt.Errorf("target %q: %w; manual recovery: inspect the target and possible backup at %q; the backup may be missing or changed; verify identity, permissions and contents before restoring anything", tx.path, *err, tx.backupPath)
+		}
+	}
+}
+
+func (t *Target) begin(ops Ops) (*transaction, func(), error) {
+	if err := t.check(); err != nil {
+		return nil, nil, err
+	}
+	release, valid, err := lockConfig(t.dirs[0].path, t.dirs[0].info, t.check)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &transaction{Target: t, ops: ops, lockValid: valid}, release, nil
+}
+
+type artifact struct {
+	path string
+	info os.FileInfo
+}
+
+func (tx *transaction) matches(a artifact, want []byte) error {
+	if err := tx.check(); err != nil {
+		return err
+	}
+	got, info, err := readSnapshot(a.path, tx.ops)
+	if err != nil {
+		return combine(ErrDrift, err)
+	}
+	if a.info == nil || !os.SameFile(a.info, info) || info.Mode() != a.info.Mode() || !bytes.Equal(got, want) {
 		return ErrDrift
 	}
-	physicalInfo, err = ops.Lstat(physical)
-	if err != nil || !os.SameFile(info, physicalInfo) {
+	return tx.check()
+}
+
+func (tx *transaction) validate(a artifact, want []byte) (validation, drift error) {
+	if err := tx.matches(a, want); err != nil {
+		return nil, err
+	}
+	validation = QuotedCause(tx.ops.Validate(a.path, want))
+	if err := tx.check(); err != nil {
+		return validation, err
+	}
+	return validation, tx.matches(a, want)
+}
+
+func (tx *transaction) stage(a *artifact, dir, pattern string, data []byte, mode os.FileMode) error {
+	var f *os.File
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+	}()
+	if err := tx.step(func() error {
+		var err error
+		f, err = tx.ops.CreateTempIn(dir, pattern)
+		if err != nil {
+			return err
+		}
+		a.path = f.Name()
+		a.info, err = f.Stat()
+		return err
+	}); err != nil {
+		return err
+	}
+	for _, op := range []func() error{
+		func() error { _, err := f.Write(data); return err },
+		func() error { return tx.ops.Chmod(f, mode) },
+		func() error { return tx.ops.Fsync(f) },
+	} {
+		if err := tx.step(func() error {
+			if err := tx.inspect(*a, 1); err != nil {
+				return err
+			}
+			if err := tx.check(); err != nil {
+				return err
+			}
+			err := op()
+			info, statErr := f.Stat()
+			if statErr == nil {
+				a.info = info
+			}
+			return combine(err, statErr)
+		}); err != nil {
+			return err
+		}
+		if err := tx.inspect(*a, 1); err != nil {
+			return err
+		}
+	}
+	if a.info.Mode() != mode {
+		return ErrDrift
+	}
+	err := f.Close()
+	f = nil
+	return QuotedCause(err)
+}
+
+func (tx *transaction) inspect(a artifact, links uint64) error {
+	info, err := tx.ops.Lstat(a.path)
+	if err != nil {
+		return QuotedCause(err)
+	}
+	if a.info == nil || !sameSnapshot(a.info, info) || !info.Mode().IsRegular() || !ownerOK(info, false) || linkCount(info) != links {
 		return ErrDrift
 	}
 	return nil
 }
 
-func privateDir(info os.FileInfo) bool {
-	if info == nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0700 {
-		return false
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return ok && stat.Uid == uint32(os.Geteuid())
-}
-
-func removeIfSame(path string, info os.FileInfo, ops Ops) bool {
-	if info == nil {
-		return false
-	}
-	current, err := ops.Lstat(path)
-	if err != nil || !os.SameFile(info, current) {
-		return false
-	}
-	return ops.Remove(path) == nil
-}
-
-// rollback never changes the 0600 backup. It prepares a separate restore file
-// with the original mode inside a private 0700 directory on the same
-// filesystem, fsyncs it, rechecks both backup and published target, then
-// atomically replaces the target. Any failure keeps the backup private.
-func rollback(path, backup string, backupInfo os.FileInfo, mode os.FileMode, original []byte, published os.FileInfo, candidate []byte, ops Ops) (Result, error) {
-	if !matchesFile(path, published, candidate, ops) || !matchesBackup(backup, backupInfo, original, ops) {
-		return Result{}, ErrRollbackHeld
-	}
-	dir := filepath.Dir(path)
-	restoreDir, err := ops.MkdirTemp(dir, ".wsb-rollback-*")
-	if err != nil {
-		return Result{}, ErrRollbackHeld
-	}
-	dirInfo, err := ops.Lstat(restoreDir)
-	if err != nil || !privateDir(dirInfo) {
-		if err == nil {
-			removeIfSame(restoreDir, dirInfo, ops)
-		} else {
-			_ = ops.Remove(restoreDir)
+func (tx *transaction) remove(a artifact, links uint64) error {
+	return tx.step(func() error {
+		if err := tx.inspect(a, links); err != nil {
+			return err
 		}
-		return Result{}, ErrRollbackHeld
-	}
-	restorePath := ""
-	var restoreInfo os.FileInfo
-	cleanup := func() {
-		if restorePath != "" {
-			removeIfSame(restorePath, restoreInfo, ops)
+		if err := tx.check(); err != nil {
+			return err
 		}
-		removeIfSame(restoreDir, dirInfo, ops)
-	}
-	file, err := ops.CreateTempIn(restoreDir, "restore-*")
-	if err != nil {
-		cleanup()
-		return Result{}, ErrRollbackHeld
-	}
-	restorePath = file.Name()
-	restoreInfo, err = file.Stat()
-	if err != nil {
-		file.Close()
-		cleanup()
-		return Result{}, ErrRollbackHeld
-	}
-	if _, err := file.Write(original); err != nil {
-		file.Close()
-		cleanup()
-		return Result{}, ErrRollbackHeld
-	}
-	if err := ops.Chmod(restorePath, mode); err != nil {
-		file.Close()
-		cleanup()
-		return Result{}, ErrRollbackHeld
-	}
-	if err := ops.Fsync(file); err != nil {
-		file.Close()
-		cleanup()
-		return Result{}, ErrRollbackHeld
-	}
-	if err := file.Close(); err != nil {
-		cleanup()
-		return Result{}, ErrRollbackHeld
-	}
-	currentInfo, err := ops.Lstat(restorePath)
-	if err != nil || !os.SameFile(restoreInfo, currentInfo) || guardFile(currentInfo) != nil || currentInfo.Mode().Perm() != mode {
-		cleanup()
-		return Result{}, ErrRollbackHeld
-	}
-	restoreInfo = currentInfo
-	restored, err := ops.ReadFile(restorePath)
-	if err != nil || !equalBytes(restored, original) {
-		cleanup()
-		return Result{}, ErrRollbackHeld
-	}
-	if err := ops.SyncDir(restoreDir); err != nil {
-		cleanup()
-		return Result{}, ErrRollbackHeld
-	}
-	if !matchesFile(path, published, candidate, ops) || !matchesBackup(backup, backupInfo, original, ops) ||
-		!matchesRestore(restorePath, restoreInfo, mode, original, ops) {
-		cleanup()
-		return Result{}, ErrRollbackHeld
-	}
-	if err := ops.Rename(restorePath, path); err != nil {
-		cleanup()
-		return Result{}, ErrRollbackHeld
-	}
-	restorePath = ""
-	if err := ops.SyncDir(dir); err != nil {
-		cleanup()
-		return Result{}, ErrRollbackHeld
-	}
-	targetInfo, statErr := ops.Lstat(path)
-	targetBytes, readErr := ops.ReadFile(path)
-	if statErr != nil || readErr != nil || !os.SameFile(restoreInfo, targetInfo) ||
-		targetInfo.Mode().Perm() != mode || !equalBytes(targetBytes, original) {
-		cleanup()
-		return Result{}, ErrRollbackHeld
-	}
-	if !matchesBackup(backup, backupInfo, original, ops) || !removeIfSame(backup, backupInfo, ops) {
-		cleanup()
-		return Result{}, ErrRollbackHeld
-	}
-	cleanup()
-	return Result{}, errors.New("published config failed validation; previous bytes restored")
+		if err := tx.ops.Remove(a.path); err != nil {
+			return err
+		}
+		if err := tx.absent(a.path); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
-func equalBytes(a, b []byte) bool { return string(a) == string(b) }
+func (tx *transaction) absent(path string) error {
+	_, err := tx.ops.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return combine(ErrDrift, QuotedCause(err))
+}
+
+func (tx *transaction) cleanDraft(a *artifact, err *error) {
+	if a.path == "" || tx.lost != nil || tx.uncertain && errors.Is(*err, ErrDrift) {
+		return
+	}
+	if cleanup := tx.remove(*a, 1); cleanup != nil {
+		*err = combine(*err, fmt.Errorf("staged file %q cleanup unconfirmed; review it manually: %w", a.path, cleanup))
+	}
+}
+
+// Apply applies the preview under a persistent advisory lock, including no-op.
+func (t *Target) Apply(previewInfo os.FileInfo, original []byte, ops Ops, mode Mode) (_ Result, err error) {
+	candidate, _, err := Preview(original, mode)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := guardFile(previewInfo); err != nil {
+		return Result{}, err
+	}
+	tx, release, err := t.begin(ops)
+	if err != nil {
+		return Result{}, err
+	}
+	defer release()
+	defer tx.finish(&err)
+	dir := t.dirs[0].path
+	previous := artifact{t.path, previewInfo}
+	if err := tx.matches(previous, original); err != nil {
+		return Result{}, err
+	}
+	if bytes.Equal(candidate, original) {
+		validation, drift := tx.validate(previous, original)
+		return Result{NoOp: true}, combine(validation, drift)
+	}
+	var temp, backup artifact
+	defer tx.cleanDraft(&temp, &err)
+	if err := tx.stage(&temp, dir, ".wsb-setup-*", candidate, previewInfo.Mode().Perm()); err != nil {
+		return Result{}, err
+	}
+	if validation, drift := tx.validate(temp, candidate); validation != nil || drift != nil {
+		return Result{}, combine(validation, drift)
+	}
+	// Verify the original before creating a private copy and again immediately
+	// before replacing it. The backup remains 0600 throughout rollback.
+	if err := tx.matches(previous, original); err != nil {
+		return Result{}, err
+	}
+	keepBackup := false
+	defer func() {
+		if backup.path == "" || keepBackup || tx.lost != nil {
+			return
+		}
+		if check := combine(tx.matches(previous, original), tx.matches(backup, original)); check != nil {
+			tx.uncertain = true
+			err = combine(err, check)
+			return
+		}
+		if cleanup := tx.remove(backup, 1); cleanup != nil {
+			tx.uncertain = true
+			err = combine(err, cleanup)
+		}
+	}()
+	err = tx.stage(&backup, dir, filepath.Base(t.path)+".wsb-backup-*", original, 0600)
+	tx.backupPath = backup.path
+	if err != nil {
+		return Result{}, err
+	}
+	if err := tx.step(func() error { return ops.SyncDir(dir) }); err != nil {
+		return Result{}, err
+	}
+	if err := combine(tx.matches(temp, candidate), combine(tx.matches(backup, original), tx.matches(previous, original))); err != nil {
+		keepBackup, tx.uncertain = true, true
+		return Result{}, err
+	}
+	if err := tx.step(func() error {
+		keepBackup, tx.uncertain = true, true
+		return ops.Rename(temp.path, t.path)
+	}); err != nil {
+		return Result{}, err
+	}
+	published := artifact{t.path, temp.info}
+	temp.path = ""
+	if err := tx.step(func() error { return ops.SyncDir(dir) }); err != nil {
+		return Result{}, tx.rollback(published, backup, candidate, original, err)
+	}
+	if err := tx.matches(published, candidate); err != nil {
+		return Result{}, combine(ErrRollbackHeld, err)
+	}
+	validation, drift := tx.validate(published, candidate)
+	if drift != nil {
+		return Result{}, combine(ErrPostValidateDrift, combine(drift, validation))
+	}
+	if validation != nil {
+		return Result{}, tx.rollback(published, backup, candidate, original, validation)
+	}
+	if err := tx.finalize(published, backup, candidate, original); err != nil {
+		return Result{}, err
+	}
+	tx.uncertain = false
+	return Result{}, nil
+}
+
+func (tx *transaction) finalize(target, backup artifact, data, original []byte) error {
+	if err := combine(tx.matches(target, data), tx.matches(backup, original)); err != nil {
+		return combine(ErrPostValidateDrift, err)
+	}
+	if err := tx.remove(backup, 1); err != nil {
+		return fmt.Errorf("%w: backup cleanup unconfirmed: %w", ErrRollbackHeld, err)
+	}
+	if err := tx.matches(target, data); err != nil {
+		return combine(ErrPostValidateDrift, err)
+	}
+	return nil
+}
+
+func (tx *transaction) rollback(published, backup artifact, candidate, original []byte, cause error) (err error) {
+	defer func() {
+		if tx.uncertain {
+			err = combine(ErrRollbackHeld, combine(cause, err))
+		}
+	}()
+	if err := combine(tx.matches(published, candidate), tx.matches(backup, original)); err != nil {
+		return err
+	}
+	dir := tx.dirs[0].path
+	if err := tx.step(func() error {
+		path, err := tx.ops.MkdirTemp(dir, ".wsb-rollback-*")
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !ownedConfigDir(info) || info.Mode() != os.ModeDir|0700 {
+			return ErrUnsafePath
+		}
+		tx.restoreDir = directory{path, info}
+		return nil
+	}); err != nil {
+		return err
+	}
+	defer func() {
+		if tx.lost == nil && !errors.Is(err, ErrDrift) && tx.restoreDir.path != "" {
+			err = combine(err, tx.removeRestoreDir())
+		}
+	}()
+	var restore artifact
+	defer tx.cleanDraft(&restore, &err)
+	if err := tx.stage(&restore, tx.restoreDir.path, "restore-*", original, published.info.Mode().Perm()); err != nil {
+		return err
+	}
+	if err := tx.step(func() error { return tx.ops.SyncDir(tx.restoreDir.path) }); err != nil {
+		return err
+	}
+	if err := combine(tx.matches(restore, original), combine(tx.matches(backup, original), tx.matches(published, candidate))); err != nil {
+		return err
+	}
+	if err := tx.step(func() error { return tx.ops.Rename(restore.path, tx.path) }); err != nil {
+		return err
+	}
+	target := artifact{tx.path, restore.info}
+	restore.path = ""
+	if err := tx.removeRestoreDir(); err != nil {
+		return err
+	}
+	if err := tx.step(func() error { return tx.ops.SyncDir(dir) }); err != nil {
+		return err
+	}
+	if err := tx.finalize(target, backup, original, original); err != nil {
+		return err
+	}
+	tx.uncertain = false
+	return fmt.Errorf("publish failed; previous bytes restored: %w", cause)
+}
+
+func (tx *transaction) removeRestoreDir() error {
+	return tx.step(func() error {
+		path := tx.restoreDir.path
+		if err := tx.ops.Remove(path); err != nil {
+			return err
+		}
+		tx.restoreDir = directory{}
+		return tx.absent(path)
+	})
+}
 
 // StandardSkeleton is the proven unmarked default layout from the pinned
 // Herdr v0.9.5 sources used when Setup creates a missing file after YES.
@@ -435,140 +457,69 @@ func StandardSkeleton() []byte {
 		"[ui.sidebar.agents]\nrows = [[\"state_icon\", \"machine\", \"workspace\", \"tab\"], [\"agent\"]]\n")
 }
 
-// ApplyCreate publishes a brand-new config without ever replacing an existing
-// path: the candidate is written fsynced into the same directory and linked
-// atomically with O_EXCL semantics (link fails when the target appeared).
-// Rollback removes only our own inode+bytes after confirmed identity; an
-// externally modified result is kept for manual recovery.
-func ApplyCreate(path string, candidate []byte, ops Ops) (Result, error) {
-	dir := filepath.Dir(path)
-	info, err := ops.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return Result{}, ErrUnsafePath
+// ApplyCreate validates a staged candidate before Link and the exact physical
+// target afterward. Link never replaces a suddenly appearing target.
+func (t *Target) ApplyCreate(candidate []byte, ops Ops) (_ Result, err error) {
+	if len(candidate) > configLimit {
+		return Result{}, ErrConfigSize
 	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || (stat.Uid != uint32(os.Geteuid()) && stat.Uid != 0) ||
-		(info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0) {
-		return Result{}, ErrUnsafePath
-	}
-	unlock, err := lockConfig(dir)
+	tx, release, err := t.begin(ops)
 	if err != nil {
 		return Result{}, err
 	}
-	defer unlock()
-	temp, err := ops.CreateTempIn(dir, ".wsb-create-*")
-	if err != nil {
+	defer release()
+	defer tx.finish(&err)
+	dir := t.dirs[0].path
+	var temp artifact
+	linked := false
+	defer func() {
+		if !linked {
+			tx.cleanDraft(&temp, &err)
+		}
+	}()
+	if err := tx.stage(&temp, dir, ".wsb-create-*", candidate, 0600); err != nil {
 		return Result{}, err
 	}
-	tempPath := temp.Name()
-	fail := func(err error) (Result, error) {
-		os.Remove(tempPath)
+	if validation, drift := tx.validate(temp, candidate); validation != nil || drift != nil {
+		return Result{}, combine(validation, drift)
+	}
+	if err := tx.step(func() error {
+		err := ops.Link(temp.path, t.path)
+		linked, tx.uncertain = err == nil, err == nil
+		return err
+	}); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			err = fmt.Errorf("config file %q appeared before publish; no replacement performed; review before retrying: %w", t.path, err)
+		}
 		return Result{}, err
 	}
-	if _, err := temp.Write(candidate); err != nil {
-		temp.Close()
-		return fail(err)
+	published := artifact{t.path, temp.info}
+	if err := tx.inspect(published, 2); err != nil {
+		return Result{}, combine(ErrRollbackHeld, err)
 	}
-	if err := ops.Chmod(tempPath, 0600); err != nil {
-		temp.Close()
-		return fail(err)
+	if err := tx.remove(temp, 2); err != nil {
+		return Result{}, combine(ErrRollbackHeld, err)
 	}
-	if err := ops.Fsync(temp); err != nil {
-		temp.Close()
-		return fail(err)
+	syncErr := tx.step(func() error { return ops.SyncDir(dir) })
+	validation, drift := tx.validate(published, candidate)
+	if drift != nil {
+		return Result{}, fmt.Errorf("%w: published file not confirmed as ours: %w", ErrRollbackHeld, combine(drift, combine(syncErr, validation)))
 	}
-	temp.Close()
-	published, err := ops.Lstat(tempPath)
-	if err != nil {
-		return fail(err)
-	}
-	if err := os.Link(tempPath, path); err != nil {
-		// The target exists or appeared: never overwrite, refuse manually.
-		return fail(errors.New("config file appeared before publish; no replacement performed; run again after manual review"))
-	}
-	os.Remove(tempPath)
-	syncErr := ops.SyncDir(dir)
-	got, readErr := ops.ReadFile(path)
-	current, statErr := ops.Lstat(path)
-	own := statErr == nil && readErr == nil && os.SameFile(published, current) && guardFile(current) == nil && equalBytes(got, candidate)
-	if !own {
-		// The published path is gone or externally changed: never overwrite it.
-		// This is the create path, so there is no backup to point at.
-		if syncErr != nil {
-			return Result{}, fmt.Errorf("config published to %q but directory sync failed and the published file is not confirmed as ours; manual review required: %w", path, syncErr)
+	if validation != nil {
+		if err := tx.remove(published, 1); err != nil {
+			return Result{}, combine(ErrRollbackHeld, combine(validation, combine(syncErr, err)))
 		}
-		return Result{}, fmt.Errorf("config published to %q but the published file is not confirmed as ours; manual review required before retrying setup", path)
-	}
-	// The file is preserved and ours: do not skip safe validation even when the
-	// directory sync failed.
-	if err := validatePath(path, published, candidate, ops); err != nil {
-		// Roll back only while the published file is still exactly ours.
-		final, finalStatErr := ops.Lstat(path)
-		finalBytes, finalReadErr := ops.ReadFile(path)
-		if finalStatErr != nil || finalReadErr != nil || !os.SameFile(published, final) || !equalBytes(finalBytes, candidate) {
-			return Result{}, ErrRollbackHeld
+		if err := tx.step(func() error { return ops.SyncDir(dir) }); err != nil {
+			return Result{}, fmt.Errorf("created config failed validation; our own file removed but directory sync failed: %w", combine(validation, combine(syncErr, err)))
 		}
-		if rmErr := os.Remove(path); rmErr != nil {
-			return Result{}, ErrRollbackHeld
-		}
-		_ = ops.SyncDir(dir)
-		return Result{}, errors.New("created config failed validation; our own file removed")
+		tx.uncertain = false
+		return Result{}, fmt.Errorf("created config failed validation; our own file removed: %w", combine(validation, syncErr))
 	}
 	if syncErr != nil {
-		return Result{}, fmt.Errorf("config created and validated at %q but directory sync failed; durability unconfirmed; run setup again to verify: %w", path, syncErr)
+		return Result{}, fmt.Errorf("config created and validated at %q but directory sync failed; durability unconfirmed: %w", t.path, syncErr)
 	}
+	tx.uncertain = false
 	return Result{}, nil
-}
-
-func guardFile(info os.FileInfo) error {
-	if info == nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return ErrUnsafePath
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Uid != uint32(os.Geteuid()) {
-		return ErrUnsafePath
-	}
-	if stat.Nlink != 1 {
-		return ErrUnsafePath
-	}
-	return nil
-}
-
-func nonce() string {
-	buf := make([]byte, 8)
-	if _, err := rand.Read(buf); err != nil {
-		panic(err)
-	}
-	return hex.EncodeToString(buf)
-}
-
-func writeBackup(path string, original []byte, ops Ops) (string, error) {
-	backup := path + ".wsb-backup-" + nonce()
-	fd, err := os.OpenFile(backup, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_CLOEXEC, 0600)
-	if err != nil {
-		return "", err
-	}
-	info, err := fd.Stat()
-	if err != nil {
-		_ = fd.Close()
-		return "", err
-	}
-	cleanup := func() { _ = removeIfSame(backup, info, ops) }
-	if _, err := fd.Write(original); err != nil {
-		_ = fd.Close()
-		cleanup()
-		return "", err
-	}
-	if err := ops.Fsync(fd); err != nil {
-		_ = fd.Close()
-		cleanup()
-		return "", err
-	}
-	if err := fd.Close(); err != nil {
-		cleanup()
-		return "", err
-	}
-	return backup, nil
 }
 
 func validConfigLock(info os.FileInfo) bool {
@@ -583,53 +534,73 @@ func validConfigLockPath(file *os.File, dir string, originalDir os.FileInfo) boo
 		d.Mode() == originalDir.Mode() && ownedConfigDir(d) && os.SameFile(a, b) && validConfigLock(a) && validConfigLock(b)
 }
 
-func ownedConfigDir(info os.FileInfo) bool {
-	owner, ok := info.Sys().(*syscall.Stat_t)
-	return ok && owner.Uid == uint32(os.Geteuid()) && info.IsDir() && info.Mode().Perm()&022 == 0
-}
-
-// lockConfig coordinates our own writers with an empty 0600 flock file in the
-// config directory, mirroring the session-lock discipline. It never repairs
-// or deletes existing files.
-func lockConfig(dir string) (func(), error) {
-	refused := errors.New("unsafe or busy config lock")
-	info, err := os.Lstat(dir)
-	if err != nil || !ownedConfigDir(info) {
-		return nil, refused
+// lockConfig never removes or repairs the persistent lock. Both the FD and
+// its binding are checked for as long as a caller holds the lock.
+func lockConfig(dir string, info os.FileInfo, checkDir func() error) (release func(), valid func() bool, err error) {
+	if err := checkDir(); err != nil {
+		return nil, nil, err
+	}
+	parent, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, QuotedCause(err)
+	}
+	parentValid := func() bool {
+		current, err := parent.Stat()
+		return err == nil && os.SameFile(info, current) && info.Mode() == current.Mode() && ownedConfigDir(current)
+	}
+	if err := checkDir(); !parentValid() || err != nil {
+		_ = parent.Close()
+		return nil, nil, combine(err, ErrGuardLost)
 	}
 	path := filepath.Join(dir, "wsb-setup.lock")
-	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
-	if err != nil {
-		return nil, refused
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if check := checkDir(); err != nil || check != nil {
+		if file != nil {
+			_ = file.Close()
+		}
+		_ = parent.Close()
+		return nil, nil, combine(check, combine(ErrUnsafePath, QuotedCause(err)))
 	}
-	file := os.NewFile(uintptr(fd), path)
-	release := func() { _ = file.Close() }
-	valid := func() bool { return validConfigLockPath(file, dir, info) }
+	release = func() {
+		_ = file.Close()
+		_ = parent.Close()
+	}
+	valid = func() bool { return parentValid() && validConfigLockPath(file, dir, info) }
+	bind := func() error {
+		if err := checkDir(); err != nil {
+			return err
+		}
+		if !valid() {
+			return fmt.Errorf("%w: lock %q is unsafe or changed", ErrGuardLost, path)
+		}
+		return nil
+	}
+	fd := int(file.Fd())
 	wait, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
 	defer cancel()
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if !valid() {
+		if err := bind(); err != nil {
 			release()
-			return nil, refused
+			return nil, nil, err
 		}
 		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
-			if !valid() {
+			if err := bind(); err != nil {
 				release()
-				return nil, refused
+				return nil, nil, err
 			}
-			return release, nil
+			return release, valid, nil
 		}
 		if err != syscall.EWOULDBLOCK && err != syscall.EINTR {
 			release()
-			return nil, refused
+			return nil, nil, QuotedCause(err)
 		}
 		select {
 		case <-wait.Done():
 			release()
-			return nil, ErrBusyLock
+			return nil, nil, ErrBusyLock
 		case <-ticker.C:
 		}
 	}

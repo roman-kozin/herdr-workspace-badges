@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"testing"
 	"time"
 )
+
+func equalBytes(a, b []byte) bool { return bytes.Equal(a, b) }
 
 func fixtureConfig(t *testing.T) []byte {
 	t.Helper()
@@ -28,6 +31,22 @@ func writeFile(t *testing.T, path string, data []byte, mode os.FileMode) {
 	if err := os.Chmod(path, mode); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func Apply(path string, info os.FileInfo, data []byte, ops Ops, mode Mode) (Result, error) {
+	target, err := ResolveConfig(path)
+	if err != nil {
+		return Result{}, err
+	}
+	return target.Apply(info, data, ops, mode)
+}
+
+func ApplyCreate(path string, data []byte, ops Ops) (Result, error) {
+	target, err := ResolveConfig(path)
+	if err != nil {
+		return Result{}, err
+	}
+	return target.ApplyCreate(data, ops)
 }
 
 func applyFixture(t *testing.T, path string, data []byte, ops Ops) (Result, error) {
@@ -233,7 +252,11 @@ func TestConfigLockRejectsUnsafeExistingEntries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if unlock, err := lockConfig(dir); err == nil {
+			parent, err := os.Lstat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if unlock, _, err := lockConfig(dir, parent, func() error { return nil }); err == nil {
 				unlock()
 				t.Fatal("accepted unsafe lock")
 			}
@@ -545,8 +568,8 @@ func TestNativePathValidationSequence(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(lines) != 1 || lines[0] != target {
-			t.Fatalf("create validated paths=%v, want only %q", lines, target)
+		if len(lines) != 2 || filepath.Dir(lines[0]) != filepath.Dir(target) || !strings.HasPrefix(filepath.Base(lines[0]), ".wsb-create-") || lines[1] != target {
+			t.Fatalf("create validated paths=%v, want staged file then %q", lines, target)
 		}
 	})
 }
@@ -618,7 +641,7 @@ func TestNativePathValidationFailureAndDrift(t *testing.T) {
 			t.Fatal(err)
 		}
 		log := filepath.Join(dir, "paths.log")
-		script := "printf '%s\\n' \"$HERDR_CONFIG_PATH\" >> \"" + log + "\"\nprintf '\\n# drift\\n' >> \"$HERDR_CONFIG_PATH\"\nexit 0\n"
+		script := "printf '%s\\n' \"$HERDR_CONFIG_PATH\" >> \"" + log + "\"\nif [ \"${HERDR_CONFIG_PATH##*/}\" = created.toml ]; then printf '\\n# drift\\n' >> \"$HERDR_CONFIG_PATH\"; fi\nexit 0\n"
 		ops := RealOps()
 		ops.Validate = recordingPathValidator(t, script)
 		if _, err := ApplyCreate(path, candidate, ops); !errors.Is(err, ErrRollbackHeld) {
@@ -754,11 +777,11 @@ func TestRollbackFailuresKeepBackupPrivate(t *testing.T) {
 				}
 			case "chmod":
 				realChmod := ops.Chmod
-				ops.Chmod = func(path string, mode os.FileMode) error {
-					if strings.Contains(path, ".wsb-rollback-") {
+				ops.Chmod = func(file *os.File, mode os.FileMode) error {
+					if strings.Contains(file.Name(), ".wsb-rollback-") {
 						return errors.New("injected chmod failure")
 					}
-					return realChmod(path, mode)
+					return realChmod(file, mode)
 				}
 			case "fsync":
 				realFsync := ops.Fsync
@@ -873,7 +896,7 @@ func TestApplyKeepsBackupWhenRollbackImpossible(t *testing.T) {
 	// pre-publish original that still carries the wrong fg.
 	ops.ReadFile = func(p string) ([]byte, error) {
 		dataBytes, err := realRead(p)
-		if err == nil && p == path && !strings.Contains(string(dataBytes), "#123123") {
+		if err == nil && filepath.Base(p) == filepath.Base(path) && !strings.Contains(string(dataBytes), "#123123") {
 			return append(append([]byte{}, dataBytes...), 'x'), nil
 		}
 		return dataBytes, err
@@ -990,8 +1013,8 @@ func TestApplyCreateSuddenTargetAppearanceNoReplace(t *testing.T) {
 		}
 		return realCreate(dir, pattern)
 	}
-	_, err := ApplyCreate(path, []byte("candidate"), ops)
-	if err == nil || !strings.Contains(err.Error(), "appeared before publish") {
+	_, err := ApplyCreate(path, []byte(standard), ops)
+	if err == nil || !errors.Is(err, os.ErrExist) || !strings.Contains(err.Error(), "appeared before publish") {
 		t.Fatalf("err=%v", err)
 	}
 	got, readErr := os.ReadFile(path)
@@ -1036,7 +1059,7 @@ func TestApplyCreateRollsBackOwnFailedValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	ops := RealOps()
-	ops.Validate = func(string, []byte) error { return errors.New("native rejected") }
+	ops.Validate = validatorFlip(ValidateCandidate, 2)
 	_, err = ApplyCreate(path, candidate, ops)
 	if err == nil || !strings.Contains(err.Error(), "our own file removed") {
 		t.Fatalf("err=%v", err)
@@ -1059,7 +1082,10 @@ func TestApplyCreateKeepsForeignModification(t *testing.T) {
 	ops := RealOps()
 	// The validator doubles as the external editor: it rewrites the published
 	// file before rejecting, so rollback must refuse to destroy foreign bytes.
-	ops.Validate = func(_ string, b []byte) error {
+	ops.Validate = func(p string, b []byte) error {
+		if filepath.Base(p) != filepath.Base(path) {
+			return ValidateCandidate(b)
+		}
 		if writeErr := os.WriteFile(path, append(append([]byte{}, b...), "# external edit\n"...), 0600); writeErr != nil {
 			t.Fatal(writeErr)
 		}

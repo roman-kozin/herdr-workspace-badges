@@ -69,8 +69,8 @@ func TestSetupCLIFakeSocket(t *testing.T) {
 		{"config identity drift", "config changed after preview", true, 2},
 		{"endpoint drift", "setup re-preflight failed", false, 1},
 		{"endpoint drift before Refresh", "config unchanged but session refresh failed", true, 2},
-		{"protocol before YES", "setup preflight failed; no config written: unsupported", false, 1},
-		{"protocol after YES", "setup re-preflight failed; no config written: unsupported", false, 2},
+		{"protocol before YES", `setup preflight failed; no config written: "unsupported`, false, 1},
+		{"protocol after YES", `setup re-preflight failed; no config written: "unsupported`, false, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base, err := filepath.EvalSymlinks("/tmp")
@@ -158,6 +158,12 @@ func TestSetupCLIFakeSocket(t *testing.T) {
 				if err != nil || !strings.Contains(out.String(), "session refreshed") || strings.Contains(out.String(), "no changes needed") != tc.noop {
 					t.Fatalf("err=%v output=%s", err, &out)
 				}
+			} else if tc.name == "config drift" {
+				// check_setup.py compares the exact error line emitted by main.
+				const wantStderr = "badges: config changed after preview; run setup again\n"
+				if got := fmt.Sprintln("badges:", err); got != wantStderr {
+					t.Fatalf("stderr = %q, want %q", got, wantStderr)
+				}
 			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("want %q, got %v", tc.want, err)
 			}
@@ -171,9 +177,14 @@ func TestSetupCLIFakeSocket(t *testing.T) {
 			if got, err := os.ReadFile(path); err != nil || string(got) != string(want) {
 				t.Fatalf("unexpected config after command: %v\n%s", err, got)
 			}
-			if tc.noop || tc.name == "endpoint drift" || strings.HasPrefix(tc.name, "protocol") {
-				if _, err := os.Lstat(filepath.Join(filepath.Dir(path), "wsb-setup.lock")); !os.IsNotExist(err) {
+			lock := filepath.Join(filepath.Dir(path), "wsb-setup.lock")
+			if tc.name == "endpoint drift" || strings.HasPrefix(tc.name, "protocol") {
+				if _, err := os.Lstat(lock); !os.IsNotExist(err) {
 					t.Fatalf("unexpected config lock: %v", err)
+				}
+			} else if tc.noop {
+				if info, err := os.Lstat(lock); err != nil || info.Size() != 0 || info.Mode() != 0600 {
+					t.Fatalf("invalid no-op config lock: %v, %v", info, err)
 				}
 			}
 		})

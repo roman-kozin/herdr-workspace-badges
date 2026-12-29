@@ -79,11 +79,11 @@ func (v *NativeValidator) ValidatePath(path string) error {
 		return ErrValidatorUnavailable
 	}
 	physical, err := filepath.EvalSymlinks(path)
-	if err != nil || !filepath.IsAbs(physical) {
+	if err != nil || physical != path {
 		return ErrValidatorUnavailable
 	}
-	before, err := os.Lstat(physical)
-	if err != nil || !before.Mode().IsRegular() || before.Mode()&os.ModeSymlink != 0 {
+	before, err := os.Lstat(path)
+	if err != nil || guardFile(before) != nil {
 		return ErrValidatorUnavailable
 	}
 	dir, err := os.MkdirTemp("", "wsb-validate-")
@@ -101,7 +101,7 @@ func (v *NativeValidator) ValidatePath(path string) error {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, trustedBin, "config", "check")
 	cmd.Dir = dir
-	cmd.Env = []string{"HERDR_CONFIG_PATH=" + physical}
+	cmd.Env = []string{"HERDR_CONFIG_PATH=" + path}
 	cmd.Stdin = nil
 	var stdout, stderr limitedBuffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -123,8 +123,8 @@ func (v *NativeValidator) ValidatePath(path string) error {
 	default: // usage errors, signals and anything else stay fail-closed
 		return ErrValidatorUnavailable
 	}
-	after, err := os.Lstat(physical)
-	if err != nil || !os.SameFile(before, after) || after.Mode().Perm() != before.Mode().Perm() {
+	after, err := os.Lstat(path)
+	if err != nil || guardFile(after) != nil || !sameSnapshot(before, after) {
 		return ErrValidatorUnavailable
 	}
 	return nil

@@ -50,7 +50,7 @@ func runWithConfigIO(argv []string, env func(string) string, parent int, in io.R
 		}
 		ops, opsErr := configOps()
 		if opsErr != nil {
-			return opsErr
+			return setup.QuotedCause(opsErr)
 		}
 		return runManualConfig(in, out, tty, env, argv[1], ops)
 	case len(argv) == 2 && argv[1] == "doctor":
