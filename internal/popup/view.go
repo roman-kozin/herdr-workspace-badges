@@ -247,19 +247,35 @@ func frame(width, height int, lines []string) (string, error) {
 	return "\x1b[H\x1b[2J" + strings.Join(lines, "\r\n"), nil
 }
 
-// pageAt is shared by drawing and movement. A numeric cell can fit any int.
-func pageAt(cursor, count int) (start, end, cols, cellWidth int) {
-	if cursor < graphicEnd {
-		return 0, graphicEnd, graphicCols, 6
-	}
-	const capacity = numericCols * gridRows
-	start = graphicEnd + (cursor-graphicEnd)/capacity*capacity
-	return start, min(start+capacity, count), numericCols, 24
+type gridLayout struct {
+	count, actions, width, visible int
 }
 
-func move(key string, cursor, action, count, actions int) (int, int) {
-	start, end, cols, _ := pageAt(cursor, count)
+func (m menu) layout(width, height int) gridLayout {
+	// Two header rows, the glyph grid, up to two detail rows, actions and footer.
+	return gridLayout{len(m.rows), len(m.actions), width, height - 2 - gridRows - 2 - len(m.actions) - 1}
+}
+
+func (l gridLayout) numericRows() int { return (l.count - graphicEnd + numericCols - 1) / numericCols }
+
+func (l gridLayout) scroll(top, cursor int) int {
+	if cursor < graphicEnd {
+		return 0
+	}
+	row := (cursor - graphicEnd) / numericCols
+	return min(max(0, l.numericRows()-l.visible), max(row-l.visible+1, min(top, row)))
+}
+
+func (l gridLayout) move(key string, cursor, action int) (int, int) {
+	cols, start := graphicCols, 0
+	if cursor >= graphicEnd {
+		cols, start = numericCols, graphicEnd
+	}
 	row := start + (cursor-start)/cols*cols
+	end := l.count
+	if start == 0 {
+		end = graphicEnd
+	}
 	switch key {
 	case "\x1b[A", "\x1bOA":
 		if action >= 0 {
@@ -268,59 +284,70 @@ func move(key string, cursor, action, count, actions int) (int, int) {
 		if row > start {
 			return cursor - cols, -1
 		}
+		if start == graphicEnd {
+			return graphicEnd - graphicCols + (cursor-row)*graphicCols/numericCols, -1
+		}
 	case "\x1b[B", "\x1bOB":
-		if action >= 0 || row+cols >= end {
-			return cursor, min(action+1, actions-1)
+		if action >= 0 || (start == graphicEnd && row+cols >= end) {
+			return cursor, min(action+1, l.actions-1)
+		}
+		if start == 0 && row+cols == end {
+			return min(graphicEnd+(cursor-row)*numericCols/graphicCols, l.count-1), -1
 		}
 		return min(cursor+cols, end-1), -1
 	case "\x1b[C", "\x1bOC":
 		if action < 0 {
-			if cursor == end-1 && end < count {
-				return end, -1
-			}
 			return min(cursor+1, row+cols-1, end-1), -1
 		}
 	case "\x1b[D", "\x1bOD":
 		if action < 0 {
-			if cursor == start && start > 0 {
-				return start - 1, -1
-			}
 			return max(row, cursor-1), -1
 		}
 	case "\x1b[5~":
-		if start > 0 {
-			previous, _, _, _ := pageAt(start-1, count)
-			return previous, -1
+		if start == graphicEnd && cursor-graphicEnd >= l.visible*numericCols {
+			return cursor - l.visible*numericCols, -1
 		}
+		return 0, -1
 	case "\x1b[6~":
-		if end < count {
-			return end, -1
+		if start == 0 {
+			return graphicEnd, -1
 		}
+		return min(cursor+l.visible*numericCols, l.count-1), -1
 	case "\x1b[H", "\x1bOH", "\x1b[1~", "\x1b[7~":
 		return 0, -1
 	case "\x1b[F", "\x1bOF", "\x1b[4~", "\x1b[8~":
-		return count - 1, -1
+		return l.count - 1, -1
 	}
 	return cursor, action
 }
 
-func (m menu) grid(cursor, action, width int) []string {
-	start, end, cols, cellWidth := pageAt(cursor, len(m.rows))
+func (m menu) grid(l gridLayout, cursor, action, top int) []string {
+	width := l.width
 	var lines []string
-	for first := start; first < end; first += cols {
-		var line strings.Builder
-		for i := first; i < min(first+cols, end); i++ {
-			mark := colored(m.rows[i].change.Slot)
-			cell := " " + mark + " "
-			if i == cursor && action < 0 {
-				cell = "[" + mark + "]"
+	appendRows := func(start, end, cols, cellWidth int) {
+		for first := start; first < end; first += cols {
+			var line strings.Builder
+			line.WriteString(strings.Repeat(" ", (width-cols*cellWidth)/2))
+			for i := first; i < min(first+cols, end); i++ {
+				mark := colored(m.rows[i].change.Slot)
+				cell := " " + mark + " "
+				if i == cursor && action < 0 {
+					cell = "[" + mark + "]"
+				}
+				line.WriteString(cell)
+				n := cells(cell)
+				if i < graphicEnd {
+					n = 3 // Two ASCII delimiters and one trusted marker in the usual terminal width.
+				}
+				line.WriteString(strings.Repeat(" ", cellWidth-n))
 			}
-			line.WriteString(cell)
-			line.WriteString(strings.Repeat(" ", cellWidth-cells(cell)))
+			lines = append(lines, strings.TrimRight(line.String(), " "))
 		}
-		lines = append(lines, strings.TrimRight(line.String(), " "))
 	}
-	statusAt := len(lines)
+	appendRows(0, graphicEnd, graphicCols, 4)
+	start := graphicEnd + top*numericCols
+	end := min(l.count, start+l.visible*numericCols)
+	appendRows(start, end, numericCols, 24) // Fits a full int and its delimiters.
 	if action < 0 {
 		r := m.rows[cursor]
 		detail := describe(r.change.Slot) + " · " + r.status
@@ -350,9 +377,15 @@ func (m menu) grid(cursor, action, width int) []string {
 		}
 		lines = append(lines, label)
 	}
-	// Leave room for the two header rows and footer within 11 visible lines.
-	if len(lines) < 8 {
-		lines = slices.Insert(lines, statusAt, "")
+	if start > graphicEnd || end < l.count {
+		more := ""
+		if start > graphicEnd {
+			more += "↑"
+		}
+		if end < l.count {
+			more += "↓"
+		}
+		return append(lines, "↑↓←→ Move  Enter Select  Esc  More: "+more)
 	}
 	return append(lines, "↑↓←→ Move   Enter Select   Esc Close")
 }

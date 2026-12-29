@@ -11,6 +11,14 @@ type attemptTTY struct {
 	wireTTY
 	keys   []string
 	output strings.Builder
+	small  bool
+}
+
+func (t *attemptTTY) Size() (int, int, error) {
+	if t.small {
+		return 52, 11, nil
+	}
+	return t.wireTTY.Size()
 }
 
 func (t *attemptTTY) Write(p []byte) (int, error) { return t.output.Write(p) }
@@ -21,6 +29,10 @@ func (t *attemptTTY) ReadKey() (string, error) {
 	}
 	key := t.keys[0]
 	t.keys = t.keys[1:]
+	if key == "shrink" {
+		t.small = true
+		return "", nil
+	}
 	return key, nil
 }
 
@@ -34,6 +46,8 @@ func TestPopupMetadataRPCAttempts(t *testing.T) {
 		busy, positive, auto bool
 	}{
 		{"Esc list", "↑↓←→ Move   Enter Select   Esc Close", []string{"\x1b"}, false, false, false},
+		{"numeric navigation then Esc", "Blue 33 · Available", []string{home, down, down, down, down, "\x1b"}, false, false, false},
+		{"numeric navigation then size failure", "Blue 33 · Available", []string{home, down, down, down, down, "shrink"}, false, false, false},
 		{"focus Unpin then Esc", "Keep badge; return to automatic", []string{end, down, "\x1b"}, false, false, false},
 		{"focus Reset then Esc", "Reassign all; remove all pins", []string{end, down, down, "\x1b"}, false, false, false},
 		{"disabled Unpin", "Already automatic; nothing to unpin", []string{end, down, "\r", "\x1b"}, false, false, true},
@@ -91,7 +105,9 @@ func TestPopupMetadataRPCAttempts(t *testing.T) {
 				}
 				env[popupEnv] = value
 				tty := &attemptTTY{keys: tc.keys}
-				if err := RunPicker(ctx, lookup(env), tty); err != nil || !tty.restored || len(tty.keys) != 0 {
+				err = RunPicker(ctx, lookup(env), tty)
+				sizeFailure := tc.name == "numeric navigation then size failure"
+				if (err != nil) != sizeFailure || sizeFailure && !strings.Contains(err.Error(), "terminal too small") || !tty.restored || len(tty.keys) != 0 {
 					t.Fatalf("picker: %v, restored=%t, unused keys=%d", err, tty.restored, len(tty.keys))
 				}
 				if !strings.Contains(tty.output.String(), tc.prompt) {

@@ -14,7 +14,7 @@ command = ["/isolated-fixture/herdr-workspace-badges", "change-badge"]
 id = "badge-picker"
 title = "Change Badge"
 placement = "popup"
-# Outer cells in Herdr 0.9.5: 53x12 inside when not clamped to the pane surface.
+# Request 53x14 inside Herdr 0.9.5 when the pane surface permits it.
 width = 56
-height = 14
+height = 16
 command = ["/isolated-fixture/herdr-workspace-badges", "badge-picker"]

@@ -82,7 +82,8 @@ func TestGridFrame(t *testing.T) {
 	}
 	for i, line := range lines[2:6] {
 		marks := sgr.FindAllStringSubmatch(line, -1)
-		if len(marks) != 8 {
+		// Slot 1 is unselected, so its cell starts with one space after the centered margin.
+		if len(marks) != 8 || len(line)-len(strings.TrimLeft(line, " ")) != 11 {
 			t.Fatalf("row %d: %q", i, line)
 		}
 		for j, mark := range marks {
@@ -93,7 +94,7 @@ func TestGridFrame(t *testing.T) {
 	}
 	plain := sgr.ReplaceAllString(body, "$1")
 	if strings.ContainsRune(plain, '\x1b') || !strings.Contains(plain, "[■]") ||
-		lines[6] != "" || lines[7] != "Pink square · Current" || strings.Count(plain, "[■]") != 1 {
+		!strings.Contains(lines[6], colored(33)) || lines[7] != "Pink square · Current" || strings.Count(plain, "[■]") != 1 {
 		t.Fatalf("bad selection or escape: %q", plain)
 	}
 	t.Log("\n" + strings.ReplaceAll(plain, "\r\n", "\n"))
@@ -117,6 +118,58 @@ func TestGridFrame(t *testing.T) {
 	}
 }
 
+func TestUnifiedGridSizesAndResize(t *testing.T) {
+	v := fixture()
+	for i := 34; i <= 42; i++ {
+		v.Snapshot.Workspaces[strconv.Itoa(i)] = badges.Workspace{State: badges.AssignedRoot, Assignment: badges.Assignment{Slot: i, Mode: badges.Auto}}
+	}
+	want := badges.Change{Action: badges.Pin, Target: v.Target, Slot: 33}
+	for _, width := range []int{52, 53, 120} {
+		for _, height := range []int{12, 14, 16} {
+			f := &fakeTTY{width: width, height: height, keys: []string{"\x1b[H", "\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\r"}}
+			got, err := Choose(f, v)
+			images := strings.Split(f.output.String(), "\x1b[H\x1b[2J")[1:]
+			if err != nil || got != want || len(images) != 6 || !strings.Contains(images[0], colored(33)) ||
+				!strings.Contains(images[0], colored(32)) || !strings.Contains(images[5], "["+colored(33)+"]") ||
+				!strings.Contains(images[5], "More: ↓") || strings.Contains(images[5], colored(math.MaxInt)) {
+				t.Fatalf("%dx%d: got %+v, %v; frames %q", width, height, got, err, images)
+			}
+		}
+	}
+	f := &fakeTTY{width: 53, height: 14, keys: []string{"\x1b[F", "shorter", "\r", "n"}}
+	got, err := Choose(f, v)
+	frames := strings.Split(f.output.String(), "\x1b[H\x1b[2J")[1:]
+	if err != nil || got.Action != 0 || len(frames) != 4 ||
+		!strings.Contains(frames[1], "["+colored(math.MaxInt)+"]") || !strings.Contains(frames[2], "["+colored(math.MaxInt)+"]") ||
+		!strings.Contains(frames[2], "More: ↑") || !strings.Contains(frames[3], "Requested: "+describe(math.MaxInt)) {
+		t.Fatalf("resize changed or lost focus: %+v, %v; frames %q", got, err, frames)
+	}
+}
+
+func TestNumericIdentityAtMinimumSize(t *testing.T) {
+	const id = "652c4414-78ba-46e6-9aa4-a295719d3721"
+	v := fixture()
+	big := v.Snapshot.Workspaces["big"]
+	delete(v.Snapshot.Workspaces, "big")
+	v.Snapshot.Workspaces[id] = big
+	for _, target := range []string{"target", id} {
+		v.Target = target
+		f := &fakeTTY{width: 52, height: 12, keys: []string{"\x1b[F", "\x1b"}}
+		got, err := Choose(f, v)
+		if err != nil || got.Action != 0 || !strings.Contains(f.output.String(), id) || !strings.Contains(f.output.String(), "["+colored(math.MaxInt)+"]") {
+			t.Fatalf("identity or number lost: %+v, %v; %q", got, err, f.output.String())
+		}
+	}
+	v.Target = "target"
+	delete(v.Snapshot.Workspaces, id)
+	v.Snapshot.Workspaces[strings.Repeat("a", 10000)] = big
+	f := &fakeTTY{width: 52, height: 12, keys: []string{"\x1b[F", "\r", "y"}}
+	got, err := Choose(f, v)
+	if err == nil || got.Action != 0 || f.restored != 1 || len(f.keys) != 2 || strings.Contains(f.output.String(), strings.Repeat("a", 100)) {
+		t.Fatalf("unrenderable owner did not fail before confirmation: %+v, %v", got, err)
+	}
+}
+
 func TestOpensOnSparseCurrent(t *testing.T) {
 	v := fixture()
 	v.Target = "big"
@@ -136,16 +189,19 @@ func TestGridMovement(t *testing.T) {
 	}{
 		{"D", 8, -1, 8, -1}, {"C", 7, -1, 7, -1},
 		{"A", 5, -1, 5, -1}, {"B", 5, -1, 13, -1},
-		{"B", 27, -1, 27, 0}, {"B", 27, 0, 27, 1},
-		{"A", 27, 1, 27, 0}, {"A", 27, 0, 27, -1},
-		{"6~", 27, 0, 32, -1}, {"6~", 37, -1, 40, -1},
-		{"5~", 41, -1, 32, -1}, {"5~", 33, -1, 0, -1},
-		{"B", 39, -1, 39, 0}, {"B", 43, -1, 44, -1},
-		{"C", 31, -1, 32, -1}, {"D", 32, -1, 31, -1},
-		{"C", 39, -1, 40, -1}, {"D", 40, -1, 39, -1},
+		{"B", 24, -1, 32, -1}, {"B", 25, -1, 32, -1}, {"B", 26, -1, 32, -1}, {"B", 27, -1, 32, -1},
+		{"B", 28, -1, 33, -1}, {"B", 29, -1, 33, -1}, {"B", 30, -1, 33, -1}, {"B", 31, -1, 33, -1},
+		{"A", 32, -1, 24, -1}, {"A", 33, -1, 28, -1},
+		{"B", 44, -1, 44, 0}, {"B", 44, 0, 44, 1},
+		{"A", 44, 1, 44, 0}, {"A", 44, 0, 44, -1},
+		{"6~", 27, 0, 32, -1}, {"6~", 37, -1, 43, -1},
+		{"5~", 41, -1, 35, -1}, {"5~", 33, -1, 0, -1},
+		{"B", 39, -1, 41, -1}, {"B", 43, -1, 44, -1},
+		{"C", 31, -1, 31, -1}, {"D", 32, -1, 32, -1},
+		{"C", 39, -1, 39, -1}, {"D", 40, -1, 40, -1},
 		{"C", 44, -1, 44, -1}, {"H", 44, -1, 0, -1}, {"F", 0, -1, 44, -1},
 	} {
-		if cursor, action := move("\x1b["+tc.key, tc.from, tc.action, 45, 2); cursor != tc.to || action != tc.a {
+		if cursor, action := (gridLayout{count: 45, actions: 2, visible: 3}).move("\x1b["+tc.key, tc.from, tc.action); cursor != tc.to || action != tc.a {
 			t.Errorf("%+v: got (%d,%d)", tc, cursor, action)
 		}
 	}
@@ -172,7 +228,7 @@ func TestArrowReachability(t *testing.T) {
 			at := queue[0]
 			queue = queue[1:]
 			for _, key := range []string{"\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"} {
-				c, a := move(key, at.cursor, at.action, len(m.rows), len(m.actions))
+				c, a := m.layout(52, 12).move(key, at.cursor, at.action)
 				if c < 0 || c >= len(m.rows) || a < -1 || a >= len(m.actions) {
 					t.Fatalf("phantom position: %d, %d", c, a)
 				}
@@ -205,7 +261,7 @@ func TestActionHelpAtMinimumSize(t *testing.T) {
 		}
 	}
 	for _, image := range strings.Split(f.output.String(), "\x1b[H\x1b[2J")[1:] {
-		if lines := strings.Split(image, "\r\n"); len(lines) > 11 {
+		if lines := strings.Split(image, "\r\n"); len(lines) > 12 {
 			t.Fatalf("too many rows: %q", lines)
 		}
 	}
@@ -223,7 +279,7 @@ func TestSwapGroupsAtMinimumSize(t *testing.T) {
 	}
 	frames := strings.Split(f.output.String(), "\x1b[H\x1b[2J")
 	for _, image := range frames[1:] {
-		if len(strings.Split(image, "\r\n")) != 11 {
+		if len(strings.Split(image, "\r\n")) > 12 {
 			t.Fatalf("wrong row budget: %q", image)
 		}
 	}
@@ -243,7 +299,7 @@ func TestResetLargeCounts(t *testing.T) {
 	}
 	v.Snapshot.Workspaces["linked"] = badges.Workspace{State: badges.NonRoot}
 	v.Snapshot.Workspaces["new"] = badges.Workspace{State: badges.NewRoot}
-	f := &fakeTTY{width: 52, height: 12, keys: []string{"\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\r", "R", "x"}}
+	f := &fakeTTY{width: 52, height: 12, keys: []string{"\x1b[F", "\x1b[B", "\x1b[B", "\r", "R", "x"}}
 	if got, err := Choose(f, v); err != nil || got != (badges.Change{}) || f.restored != 1 {
 		t.Fatalf("got %+v (%v)", got, err)
 	}
@@ -281,6 +337,10 @@ func (f *fakeTTY) ReadKey() (string, error) {
 	f.keys = f.keys[1:]
 	if k == "resize" {
 		f.width = 55
+		return "", nil
+	}
+	if k == "shorter" {
+		f.height = 12
 		return "", nil
 	}
 	if k == "shrink" {

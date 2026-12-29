@@ -42,7 +42,7 @@ func Choose(t Terminal, v View) (choice badges.Change, err error) {
 	if restore == nil {
 		return choice, errors.New("terminal restoration unavailable")
 	}
-	cursor, action := m.cursor, -1
+	cursor, action, top := m.cursor, -1, 0
 	var pending badges.Change
 	var typed string
 	for {
@@ -55,8 +55,13 @@ func Choose(t Terminal, v View) (choice badges.Change, err error) {
 		}
 		cols, height = min(cols, 120), min(height, 64)
 		const separator = " · "
-		lines := []string{m.name(m.target, cols-1-cells(separator+m.current)) + separator + m.current,
-			"Shared tab: other viewers can also confirm"}
+		header := m.name(m.target, cols-1-cells(separator+m.current)) + separator + m.current
+		lines := []string{header, "Shared tab: other viewers can also confirm"}
+		if cells(header) >= cols {
+			lines = []string{m.name(m.target, cols-1), m.current + " | Others can confirm"}
+		}
+		layout := m.layout(cols, height)
+		top = layout.scroll(top, cursor)
 		switch pending.Action {
 		case badges.Swap:
 			lines = append(lines, m.swapPrompt(cursor, cols)...)
@@ -64,7 +69,7 @@ func Choose(t Terminal, v View) (choice badges.Change, err error) {
 			lines = append(lines, m.resetPrompt()...)
 			lines = append(lines, "> "+typed)
 		default:
-			lines = append(lines, m.grid(cursor, action, cols)...)
+			lines = append(lines, m.grid(layout, cursor, action, top)...)
 		}
 		image, err := frame(cols, height, lines)
 		if err != nil {
@@ -117,7 +122,7 @@ func Choose(t Terminal, v View) (choice badges.Change, err error) {
 			}
 		default:
 			if !enter {
-				cursor, action = move(key, cursor, action, len(m.rows), len(m.actions))
+				cursor, action = layout.move(key, cursor, action)
 				continue
 			}
 			selected := m.rows[cursor].change
