@@ -42,6 +42,50 @@ class WitnessTests(unittest.TestCase):
                         with self.assertRaises(witness.Unarmed):
                             probe.identity(42, 10)
 
+    def test_proc_taskinfo_sdk_15_4_resident_size(self):
+        probe = witness.Libproc.__new__(witness.Libproc)
+        for size, virtual, resident in ((96, 8192, 4096), (0, 8192, 4096), (-1, 8192, 4096),
+                                        (95, 8192, 4096), (97, 8192, 4096), (96, 8192, 0),
+                                        (96, 4096, 8192)):
+            with self.subTest(size=size, virtual=virtual, resident=resident):
+                raw = struct.pack('=QQ', virtual, resident) + bytes(80)
+
+                def info(pid, flavor, arg, buf, length, raw=raw, size=size):
+                    self.assertEqual((pid, flavor, arg, length), (42, 4, 0, 96))
+                    ctypes.memmove(buf, raw, len(raw))
+                    return size
+
+                with patch.object(probe, 'info', info, create=True):
+                    if (size, virtual, resident) == (96, 8192, 4096):
+                        self.assertEqual(probe.resident_bytes(42), 4096)
+                    else:
+                        with self.assertRaises(witness.Unarmed):
+                            probe.resident_bytes(42)
+
+    def test_direct_child_requires_exact_picker_path_not_the_hook_binary(self):
+        probe = witness.Libproc.__new__(witness.Libproc)
+        picker = Path('/fake/private/badge-picker')
+        server = Mock(pid=10)
+        server.poll.return_value = None
+
+        def children(pid, pids, _size):
+            self.assertEqual(pid, server.pid)
+            pids[:2] = [41, 42]
+            return 2
+
+        def path(pid, buf, _size):
+            buf.value = b'/fake/private/build/badges' if pid == 41 else b'/fake/private/badge-picker'
+            return len(buf.value)
+
+        identity = (42, 10, 100, 1)
+        full = (42, 10, 42, 10, 100, 1)
+        with (patch.object(probe, 'children', children, create=True),
+              patch.object(probe, 'path', path, create=True),
+              patch.object(probe, 'identity', return_value=identity),
+              patch.object(probe, 'full_identity', return_value=full) as inspect):
+            self.assertEqual(probe.identities(server, picker), [full])
+        inspect.assert_called_once_with(42, 10)
+
     def test_requires_stable_identity_and_no_pending_event(self):
         with patch.object(witness, 'select', SELECT):
             for first, second, events, arm_calls in (

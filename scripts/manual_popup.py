@@ -4,6 +4,8 @@ import argparse
 import json
 import os
 import re
+import select
+import shutil
 import signal
 import stat
 import subprocess
@@ -14,6 +16,7 @@ from pathlib import Path
 import check_go_hooks as hooks
 import check_production_popup as popup
 import check_sessions as bench
+import popup_exit
 from check_worktrees import linked, primary
 from preview_badges import CONTRAST, attach, git_fixture
 
@@ -50,9 +53,14 @@ rows = [["state_icon", {markers}, "machine", "workspace", "tab"], ["agent"]]
 '''
 
 
-def manifest_text(fixture, binary):
+def manifest_text(fixture, binary, picker=None):
     argv = json.dumps([str(binary)])
-    return (popup.fixture_text(fixture, binary)
+    text = popup.fixture_text(fixture, binary)
+    if picker is not None:
+        entry = json.dumps([str(binary), 'badge-picker'])
+        bench.require(text.count(entry) == 1, 'unexpected picker fixture argv')
+        text = text.replace(entry, json.dumps([str(picker), 'badge-picker']))
+    return (text
             + ''.join(f'\n[[events]]\non = "{event}"\ncommand = {argv}\n'
                       for event in (*hooks.CREATE, 'worktree.created'))
             + '\n[[actions]]\nid = "refresh"\ntitle = "Refresh"\n'
@@ -84,6 +92,115 @@ def build(root, env, tracked):
     go('build', '-trimpath', '-buildvcs=false', '-o', binary, './cmd/herdr-workspace-badges', seconds=120)
     tracked[binary] = ('build', popup.physical(binary))
     return binary
+
+
+def picker_file(path, binary):
+    info = path.lstat()
+    bench.require(path.resolve(strict=True) == path and stat.S_ISREG(info.st_mode)
+                  and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o500
+                  and info.st_nlink == 1 and bench.identity(info) != bench.identity(binary.lstat()),
+                  'unsafe picker copy')
+    return bench.identity(info)
+
+
+def copy_picker(root, binary, digest):
+    picker = root / 'badge-picker'
+    with binary.open('rb') as source, picker.open('xb') as target:
+        shutil.copyfileobj(source, target)
+        os.fchmod(target.fileno(), 0o500)
+    identity = picker_file(picker, binary)
+    bench.require(popup.physical(picker) == digest and picker_file(picker, binary) == identity,
+                  'picker copy mismatch')
+    return picker, identity
+
+
+class PickerWatch:
+    def __init__(self, server, picker, lib, queue):
+        self.server, self.picker, self.lib, self.queue = server, picker, lib, queue
+        bench.require(server.poll() is None, 'picker server not live')
+        self.server_id = lib.identity(server.pid, os.getpid())
+        self.pid = self.rss = None
+        self.observed = self.done = False
+
+    def check_server(self):
+        bench.require(self.server.poll() is None
+                      and self.lib.identity(self.server.pid, os.getpid()) == self.server_id,
+                      'picker server changed')
+
+    def identities(self):
+        self.check_server()
+        found = self.lib.identities(self.server, self.picker)
+        self.check_server()
+        return found
+
+    def tick(self, client):
+        if self.done:
+            return
+        try:
+            if client.poll() is not None:
+                self.done = True
+            elif self.pid is not None:
+                self.check_exit(client)
+            else:
+                before = self.identities()
+                if not before:
+                    return
+                self.pid = popup_exit.arm(self.identities_for(before), self.queue)
+                self.sample(client, before)
+        except Exception:  # noqa: BLE001 — observation must never interrupt the manual scene.
+            self.done = True
+
+    def identities_for(self, before):
+        def stable():
+            current = self.identities()
+            bench.require(current == before, 'picker identity changed')
+            return current
+        return stable
+
+    def check_exit(self, client):
+        if popup_exit.exited(self.queue, self.pid, 0):
+            self.check_server()
+            self.observed = client.poll() is None
+            self.done = True
+        return self.done
+
+    def sample(self, client, before):
+        stable = self.identities_for(before)
+        try:
+            stable()
+        except (OSError, bench.CheckError):
+            return
+        if self.check_exit(client) or client.poll() is not None:
+            return
+        try:
+            rss = self.lib.resident_bytes(self.pid)
+            stable()
+        except (OSError, bench.CheckError):
+            # The armed NOTE_EXIT remains useful even when the single RSS attempt fails.
+            return
+        if not self.check_exit(client) and client.poll() is None:
+            self.rss = rss
+
+
+def attach_observed(session, picker):
+    watcher = queue = None
+    try:
+        try:
+            queue = select.kqueue()
+            watcher = PickerWatch(session.process, picker, popup_exit.Libproc(), queue)
+        except Exception:  # noqa: BLE001 — unavailable observation is not a scene failure.
+            watcher = None
+        if watcher is None:
+            attach(session)
+        else:
+            attach(session, watch_client=watcher.tick)
+    finally:
+        if queue is not None:
+            try:
+                queue.close()
+            except Exception:  # noqa: BLE001 — cannot certify the observation; continue cleanup.
+                watcher = None
+    return watcher
 
 
 def ready_marker(session, workspace, pane, slot, *, linked_to=None):
@@ -120,12 +237,13 @@ def seed(session):
     popup.focus(session, atlas)
 
 
-def run(herdr, revision):
+def run(herdr, revision, *, observe_picker=False):
     progress = popup.Progress()
     root = Path(tempfile.mkdtemp(prefix='wm-', dir='/private/tmp'))
     session = None
     postcheck = None
     tracked = {}
+    picker = picker_identity = watcher = None
     try:
         progress.stage = 'private-root'
         info = root.lstat()
@@ -149,6 +267,9 @@ def run(herdr, revision):
             for path, (role, digest) in tracked.items():
                 require_unchanged(lambda path=path, digest=digest: popup.physical(path) == digest, 'stand input SHA changed',
                                   postcheck_role=role if final else None)
+            if picker is not None:
+                require_unchanged(lambda: picker_file(picker, binary) == picker_identity, 'picker copy changed',
+                                  postcheck_role='build' if final else None)
 
         def verify(*, final=False):
             guard(final=final)
@@ -162,13 +283,16 @@ def run(herdr, revision):
 
         progress.stage = 'build'
         binary = build(root, env, tracked)
+        if observe_picker:
+            picker, picker_identity = copy_picker(root, binary, tracked[binary][1])
+            tracked[picker] = ('build', tracked[binary][1])
         config = root / 'c/herdr/config.toml'
         config.parent.mkdir(mode=0o700)
         config.write_text(config_text(), encoding='ascii')
         env['HERDR_CONFIG_PATH'] = str(config)
         manifest = binary.with_name('herdr-plugin.toml')
         with manifest.open('x', encoding='ascii') as stream:
-            stream.write(manifest_text(popup.MANIFEST.read_text(encoding='ascii'), binary))
+            stream.write(manifest_text(popup.MANIFEST.read_text(encoding='ascii'), binary, picker))
         for role, path in (('config', config), ('manifest', manifest)):
             tracked[path] = (role, popup.physical(path))
 
@@ -195,7 +319,11 @@ def run(herdr, revision):
         session.check_ping()
         print('Change Badge: Ctrl+B, then F12. Cancel popup: Esc. Detach: Ctrl+B, then q.\n'
               'Only fixture workspaces: no personal commands or secrets. No automatic UX verdict.', flush=True)
-        attach(session)
+        if observe_picker:
+            print('Open once, hold the picker open for a few seconds, close it and wait before detaching.', flush=True)
+            watcher = attach_observed(session, picker)
+        else:
+            attach(session)
     except Exception as exc:  # noqa: BLE001 — classify without exposing private data.
         progress.record(exc)
     finally:
@@ -213,6 +341,12 @@ def run(herdr, revision):
             bench.interrupted = interrupted
             print(f'Private profile retained (do not reuse): {root}', flush=True)
         progress.close('interrupt', bench.check_interrupt)
+    if observe_picker:
+        if progress.primary or progress.cleanup:
+            watcher = None
+        rss = f'{watcher.rss} bytes (one sample)' if watcher is not None and watcher.rss is not None else 'unknown'
+        outcome = 'observed before detach' if watcher is not None and watcher.observed else 'unknown'
+        print(f'Picker RSS: {rss}\nPicker exit: {outcome}', flush=True)
     if progress.primary:
         stage, reason = progress.primary
         print(f'FAIL manual [{stage}]: {reason}', flush=True)
@@ -230,6 +364,7 @@ def main():
     parser.add_argument('--herdr', type=Path, required=True, help='physical absolute pinned Herdr executable')
     parser.add_argument('--revision', required=True, help='separately approved clean checkout HEAD')
     parser.add_argument('--approved-offline-live', action='store_true', help='attest live approval and external network sandbox')
+    parser.add_argument('--observe-picker', action='store_true', help='sample one picker RSS and witness its exit')
     args = parser.parse_args()
     if not (args.approved_offline_live and re.fullmatch('[0-9a-f]{40}', args.revision)):
         parser.error('requires separate live approval, network sandbox and exact revision')
@@ -241,7 +376,7 @@ def main():
     old = os.umask(0o077)
     try:
         try:
-            return run(args.herdr, args.revision)
+            return run(args.herdr, args.revision, observe_picker=args.observe_picker)
         except (OSError, subprocess.SubprocessError):
             print('FAIL manual: preflight or IO error; stop, do not retry.', flush=True)
             return 1

@@ -1,6 +1,8 @@
 """Offline manual launcher checks; no Herdr, Go, TTY or sockets."""
 
 import hashlib
+import os
+import stat
 import tempfile
 import tomllib  # pyright: ignore[reportMissingImports] — launcher requires Python 3.11+
 import unittest
@@ -44,6 +46,127 @@ class ManualTests(unittest.TestCase):
         self.assertEqual([(r['id'], r['command']) for r in data['actions']],
                          [('change-badge', [binary, 'change-badge']), ('refresh', [binary, 'refresh'])])
         self.assertEqual(data['panes'][0]['command'], [binary, 'badge-picker'])
+
+    def test_picker_copy_is_distinct_and_exclusive_to_the_popup_entry(self):
+        fixture = manual.popup.MANIFEST.read_text(encoding='ascii')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            binary = root / 'original'
+            binary.write_bytes(b'fake build')
+            digest = manual.popup.physical(binary)
+            picker, identity = manual.copy_picker(root, binary, digest)
+            self.assertEqual(picker, root / 'badge-picker')
+            self.assertEqual(picker.stat().st_nlink, 1)
+            self.assertEqual(stat.S_IMODE(picker.stat().st_mode), 0o500)
+            self.assertNotEqual(identity, manual.bench.identity(binary.stat()))
+            self.assertEqual(manual.popup.physical(picker), digest)
+            default = tomllib.loads(manual.manifest_text(fixture, binary))
+            observed = tomllib.loads(manual.manifest_text(fixture, binary, picker))
+            self.assertEqual(observed['panes'][0]['command'], [str(picker), 'badge-picker'])
+            observed['panes'][0]['command'][0] = str(binary)
+            self.assertEqual(observed, default)
+            with self.assertRaises(FileExistsError):
+                manual.copy_picker(root, binary, digest)
+            (root / 'extra-link').hardlink_to(picker)
+            with self.assertRaises(manual.bench.CheckError):
+                manual.picker_file(picker, binary)
+            (root / 'extra-link').unlink()
+            picker.chmod(0o700)
+            with self.assertRaises(manual.bench.CheckError):
+                manual.picker_file(picker, binary)
+            picker.unlink()
+            picker.symlink_to(binary)
+            with self.assertRaises(manual.bench.CheckError):
+                manual.picker_file(picker, binary)
+            picker.unlink()
+            with self.assertRaises(manual.bench.CheckError):
+                manual.copy_picker(root, binary, bytes(32))
+
+    def picker_watch(self):
+        server, lib, queue, client = Mock(pid=10), Mock(), Mock(), Mock()
+        server.poll.return_value = client.poll.return_value = None
+        lib.identity.return_value = (10, os.getpid(), 100, 1)
+        lib.identities.return_value = [(42, 10, 42, 10, 101, 2)]
+        lib.resident_bytes.return_value = 4096
+        picker = Path('/fake/private/badge-picker')
+        return manual.PickerWatch(server, picker, lib, queue), client
+
+    def test_single_sample_and_exit_before_client_detach(self):
+        watch, client = self.picker_watch()
+        with (patch.object(manual.popup_exit, 'arm', side_effect=lambda find, _: find()[0][0]) as arm,
+              patch.object(manual.popup_exit, 'exited', side_effect=[False, False, True]) as exited):
+            watch.tick(client)
+            self.assertEqual(watch.rss, 4096)
+            self.assertFalse(watch.observed)
+            watch.tick(client)
+            watch.tick(client)
+        self.assertTrue(watch.observed)
+        watch.lib.resident_bytes.assert_called_once_with(42)
+        watch.lib.identities.assert_called_with(watch.server, watch.picker)
+        self.assertEqual(arm.call_count, 1)
+        self.assertEqual(exited.call_count, 3)
+
+    def test_denial_pid_reuse_and_exit_race_do_not_publish_rss_or_retry(self):
+        for fault in ('deny', 'reuse', 'exit'):
+            with self.subTest(fault=fault):
+                watch, client = self.picker_watch()
+
+                def read_rss(_pid, fault=fault, watch=watch):
+                    if fault == 'deny':
+                        raise OSError('private')
+                    if fault == 'reuse':
+                        watch.lib.identities.return_value = [(42, 10, 42, 10, 102, 3)]
+                    return 4096
+
+                watch.lib.resident_bytes.side_effect = read_rss
+                with (patch.object(manual.popup_exit, 'arm', return_value=42) as arm,
+                      patch.object(manual.popup_exit, 'exited', side_effect=[False, True, True])):
+                    watch.tick(client)
+                    watch.tick(client)
+                self.assertIsNone(watch.rss)
+                watch.lib.resident_bytes.assert_called_once_with(42)
+                arm.assert_called_once()
+
+    def test_ambiguity_abandons_observation_and_detach_never_drains_event(self):
+        watch, client = self.picker_watch()
+        watch.lib.identities.return_value += [(43, 10, 43, 10, 101, 3)]
+        watch.tick(client)  # Real arm rejects ambiguity before even touching the fake queue.
+        watch.tick(client)
+        watch.queue.control.assert_not_called()
+        watch.lib.resident_bytes.assert_not_called()
+        self.assertTrue(watch.done)
+        for poll in ([0], [None, 0]):
+            with self.subTest(poll=poll):
+                watch, client = self.picker_watch()
+                watch.pid = 42
+                client.poll.side_effect = poll
+                with patch.object(manual.popup_exit, 'exited', return_value=True) as exited:
+                    watch.tick(client)
+                    self.assertEqual(exited.call_count, len(poll) - 1)
+                self.assertFalse(watch.observed)
+
+    def test_observer_close_failure_never_replaces_attach_exception(self):
+        session, queue, watcher = Mock(), Mock(), Mock()
+        queue.close.side_effect = OSError('private observer close error')
+        with (patch.object(manual.select, 'kqueue', return_value=queue, create=True),
+              patch.object(manual.popup_exit, 'Libproc'), patch.object(manual, 'PickerWatch', return_value=watcher),
+              patch.object(manual, 'attach', side_effect=KeyboardInterrupt) as attach):
+            with self.assertRaises(KeyboardInterrupt):
+                manual.attach_observed(session, Path('/fake/private/badge-picker'))
+            attach.assert_called_once_with(session, watch_client=watcher.tick)
+            queue.close.assert_called_once_with()
+            attach.side_effect = None
+            self.assertIsNone(manual.attach_observed(session, Path('/fake/private/badge-picker')))
+            watcher.tick.assert_not_called()  # No late drain after attach or while stopping the server.
+
+    def test_observer_setup_denial_keeps_plain_attach(self):
+        session, queue = Mock(), Mock()
+        with (patch.object(manual.select, 'kqueue', return_value=queue, create=True),
+              patch.object(manual.popup_exit, 'Libproc', side_effect=OSError('private denial')),
+              patch.object(manual, 'attach') as attach):
+            self.assertIsNone(manual.attach_observed(session, Path('/fake/private/badge-picker')))
+        attach.assert_called_once_with(session)
+        queue.close.assert_called_once_with()
 
     def test_bad_tool_hash_stops_before_command_and_retains_root(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -114,11 +237,16 @@ class ManualTests(unittest.TestCase):
                   patch.object(manual.bench, 'result_payload', return_value={
                       'plugin_id': manual.popup.PLUGIN, 'manifest_path': str(root / 'herdr-plugin.toml'), 'enabled': True}),
                   patch.object(manual, 'seed'),
-                  patch.object(manual, 'attach', side_effect=manual.bench.CheckError('secret attach failure')),
+                  patch.object(manual, 'copy_picker') as copy,
+                  patch.object(manual.select, 'kqueue', create=True) as queue,
+                  patch.object(manual, 'attach', side_effect=manual.bench.CheckError('secret attach failure')) as attach,
                   patch.object(manual.hooks, 'stop', side_effect=stop),
                   patch.object(manual.popup, 'stop_child', side_effect=lambda *_: phases.append('fallback')),
                   patch.object(manual, 'print', create=True) as output):
                 self.assertEqual(manual.run(Path('/fake/herdr'), 'a' * 40), 1)
+            copy.assert_not_called()
+            queue.assert_not_called()
+            attach.assert_called_once_with(session)
             self.assertEqual(phases, ['stop', 'fallback', 'postcheck'])
             lines = [entry.args[0] for entry in output.call_args_list]
             self.assertEqual([line for line in lines if line.startswith('FAIL')], [

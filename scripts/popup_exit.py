@@ -34,6 +34,16 @@ class Libproc:
             raise Unarmed('child identity drift')
         return pid, parent, sec, usec
 
+    def resident_bytes(self, pid):
+        # Darwin SDK 15.4, arm64/x86_64: proc_taskinfo size 96, resident size at offset 8.
+        info = ctypes.create_string_buffer(96)
+        if self.info(pid, 4, 0, info, len(info)) != len(info):
+            raise Unarmed('task info unavailable')
+        virtual, resident = struct.unpack_from('=QQ', info)
+        if not 0 < resident <= virtual:
+            raise Unarmed('invalid resident size')
+        return resident
+
     def full_identity(self, pid, ppid):
         before = self.identity(pid, ppid)
         try:

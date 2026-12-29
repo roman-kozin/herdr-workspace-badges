@@ -202,7 +202,7 @@ def seed(session, mode, scene, variant=None):
           flush=True)
 
 
-def attach(session, *, seconds=900, watch=None):
+def attach(session, *, seconds=900, watch=None, watch_client=None):
     bench.check_interrupt()
     bench.require(session.socket_identities() == session.sockets, "preview client socket replaced")
     with socket.socket(socket.AF_UNIX) as probe:
@@ -222,6 +222,8 @@ def attach(session, *, seconds=900, watch=None):
             bench.check_interrupt()
             if watch is not None:
                 watch()
+            if watch_client is not None:
+                watch_client(client)
             bench.require(time.monotonic() < deadline, f"preview client time limit ({seconds} s)")
             time.sleep(0.1)
         bench.require(client.returncode == 0, "preview client exited unsuccessfully")
