@@ -6,7 +6,7 @@ When several Workspaces and agents are visible in the [Herdr TUI](https://herdr.
 
 ## Installation
 
-**This repository is private; public installation is not available.** The [root plugin manifest](herdr-plugin.toml) is prepared locally and independently reviewed, and its build passed offline with Go 1.26.1. Standard Herdr install and uninstall have not been run for this candidate; no public rollout is promised.
+**Standard Herdr installation requires access to this repository.** The [root plugin manifest](herdr-plugin.toml) is included in the repository and has been independently reviewed, and its build passed offline with Go 1.26.1. Standard Herdr install and uninstall have not been run for this candidate; no public rollout is promised.
 
 The intended route follows Herdr v0.9.5's standard `herdr plugin install owner/repo[/subdir]` contract. This project has a root manifest, so no subdirectory is needed. Herdr fetches the remote HEAD or a revision selected with `--ref`, reads the manifest, runs `[[build]]` after confirmation as your user outside a Herdr sandbox, and then registers the plugin. Before confirming, verify access to the repository and review the source, manifest, and build command at a revision you trust. Git fetch requires network access; Git and a compatible Go toolchain must be on `PATH`. The build uses vendored source rather than downloading a prebuilt binary. Neither a tag nor a GitHub Release is required by Herdr for installation; tagging and Marketplace indexing are separate decisions.
 
