@@ -20,6 +20,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
+      BASE_SHA: ${{ github.event.before || github.event.pull_request.base.sha }}
+      TARGET_SHA: ${{ github.sha }}
       GOENV: 'off'
       GOWORK: 'off'
       GOTOOLCHAIN: local
@@ -30,17 +32,61 @@ jobs:
       # PRs can change this workflow. The owner must review workflow changes.
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
+      - name: Detect changes
+        id: changes
+        shell: bash
+        run: |
+          code=false
+          trap '
+            if [ "$?" -ne 0 ]; then code=true; fi
+            printf "code=%s\n" "$code" >> "$GITHUB_OUTPUT"
+            exit 0
+          ' EXIT
+          set -uo pipefail
+
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            range="$BASE_SHA...$TARGET_SHA"
+          else
+            base="$BASE_SHA"
+            empty='0000000000000000000000000000000000000000'
+            if [ -z "$base" ] || [ "$base" = "$empty" ]; then
+              code=true
+              exit 0
+            fi
+            if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+              code=true
+              exit 0
+            fi
+            range="$base..$TARGET_SHA"
+          fi
+
+          changed="${RUNNER_TEMP}/badges-changed-files.z"
+          if ! git diff --name-only -z "$range" > "$changed"; then
+            code=true
+            exit 0
+          fi
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              *.md|docs/*|LICENSE|.gitignore) ;;
+              *) code=true ;;
+            esac
+          done < "$changed"
+          exit 0
       - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        if: steps.changes.outputs.code == 'true'
         with:
           go-version: '1.26.1'
           cache: false
       - name: Go tests
+        if: steps.changes.outputs.code == 'true'
         run: go test -mod=vendor -count=1 ./...
       - name: Python offline stand tests
+        if: steps.changes.outputs.code == 'true'
         run: python3 -B -m unittest discover -s scripts -p 'test_*.py'
       - name: Compile native and cross targets
+        if: steps.changes.outputs.code == 'true'
         shell: bash
         run: |
           # herdr-plugin.toml is authoritative; never execute its data.
