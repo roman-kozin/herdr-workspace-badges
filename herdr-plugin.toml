@@ -1,0 +1,79 @@
+id = "herdr-workspace-badges"
+name = "Herdr Workspace Badges"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+platforms = ["macos", "linux"]
+
+[[build]]
+command = [
+  "env", "GOENV=off", "GOWORK=off", "GOTOOLCHAIN=local",
+  "GOPROXY=off", "GOSUMDB=off", "CGO_ENABLED=0",
+  "go", "build", "-mod=vendor", "-trimpath", "-buildvcs=false",
+  "-o", "./herdr-workspace-badges", "./cmd/herdr-workspace-badges",
+]
+
+[[startup]]
+command = ["./herdr-workspace-badges"]
+
+[[events]]
+on = "workspace.created"
+command = ["./herdr-workspace-badges"]
+
+[[events]]
+on = "workspace.updated"
+command = ["./herdr-workspace-badges"]
+
+[[events]]
+on = "workspace.closed"
+command = ["./herdr-workspace-badges"]
+
+[[events]]
+on = "pane.created"
+command = ["./herdr-workspace-badges"]
+
+[[events]]
+on = "pane.moved"
+command = ["./herdr-workspace-badges"]
+
+[[events]]
+on = "pane.closed"
+command = ["./herdr-workspace-badges"]
+
+[[events]]
+on = "pane.agent_status_changed"
+command = ["./herdr-workspace-badges"]
+
+[[events]]
+on = "worktree.created"
+command = ["./herdr-workspace-badges"]
+
+[[events]]
+on = "worktree.opened"
+command = ["./herdr-workspace-badges"]
+
+[[events]]
+on = "worktree.removed"
+command = ["./herdr-workspace-badges"]
+
+[[actions]]
+id = "refresh"
+title = "Refresh"
+command = ["./herdr-workspace-badges", "refresh"]
+
+[[actions]]
+id = "clear"
+title = "Clear"
+command = ["./herdr-workspace-badges", "clear"]
+
+[[actions]]
+id = "change-badge"
+title = "Change Badge"
+command = ["./herdr-workspace-badges", "change-badge"]
+
+[[panes]]
+id = "badge-picker"
+title = "Change Badge"
+placement = "popup"
+width = 56
+height = 16
+command = ["./herdr-workspace-badges", "badge-picker"]
