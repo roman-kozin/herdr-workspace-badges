@@ -15,6 +15,7 @@ import (
 var doctorMessages = map[string]string{
 	"missing":               "No config file found. Check the invocation's config selection and create the intended file if needed.",
 	"unavailable":           "Input could not be checked. Use a readable, safe regular config file with explicit sidebar rows.",
+	"missing_rows":          "Sidebar rows are not configured. Run Setup or add the layout manually.",
 	"invalid_toml":          "TOML cannot be parsed; sidebar rows were not checked. Correct the TOML syntax.",
 	"invalid_shape":         "Sidebar structure is invalid; layouts were not checked. Correct the indicated field type.",
 	"row_limit":             "Herdr can reject this layout. Use at most 16 rows.",
@@ -105,7 +106,7 @@ func runDoctor(out io.Writer, env func(string) string, lookup func(string) (stri
 			if cause == "missing" {
 				cause = "missing_marker_config"
 			}
-			if cause == "unavailable" || cause == "invalid_toml" || cause == "invalid_shape" {
+			if cause == "unavailable" || cause == "missing_rows" || cause == "invalid_toml" || cause == "invalid_shape" {
 				status = "UNCHECKED"
 			}
 			emit(status, strings.TrimSpace(where+" "+f.Key), cause)

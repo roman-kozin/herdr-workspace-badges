@@ -1,6 +1,6 @@
 id = "herdr-workspace-badges"
 name = "Herdr Workspace Badges"
-version = "0.1.0"
+version = "0.1.1"
 min_herdr_version = "0.9.5"
 platforms = ["macos", "linux"]
 

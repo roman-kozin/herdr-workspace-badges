@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -224,6 +225,25 @@ func TestRunPickerRejectsMismatchAndCancels(t *testing.T) {
 				t.Fatalf("RPCs=%d mutations=%v", a.calls, a.mutations)
 			}
 		})
+	}
+}
+
+func TestChangeBadgeCLIContext(t *testing.T) {
+	for _, tc := range []struct {
+		source, correlation string
+		ok                  bool
+	}{
+		{"cli", "cli:plugin", true}, {"cli", "keybinding", false},
+		{"keybinding", "keybinding", true}, {"keybinding", "cli:plugin", false},
+		{"api", "action-rpc", true},
+	} {
+		env := map[string]string{
+			"HERDR_PLUGIN_ID": popupPlugin, "HERDR_PLUGIN_ACTION_ID": popupAction,
+			"HERDR_PLUGIN_CONTEXT_JSON": fmt.Sprintf(`{"workspace_id":"w","tab_id":"t","focused_pane_id":"p","invocation_source":%q,"correlation_id":%q}`, tc.source, tc.correlation),
+		}
+		if _, err := popupContext(lookup(env), false); (err == nil) != tc.ok {
+			t.Errorf("%s/%s: %v", tc.source, tc.correlation, err)
+		}
 	}
 }
 

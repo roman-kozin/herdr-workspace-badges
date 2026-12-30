@@ -44,7 +44,9 @@ func popupContext(env func(string) string, entry bool) (PopupTarget, error) {
 		if actionID != "" || entryID != popupEntry || c.Source != "api" || c.Correlation != "plugin-pane" {
 			return PopupTarget{}, errEvent
 		}
-	} else if actionID != popupAction || entryID != "" || !(c.Source == "api" || c.Source == "keybinding" && c.Correlation == "keybinding") {
+	} else if actionID != popupAction || entryID != "" || !(c.Source == "api" ||
+		c.Source == "keybinding" && c.Correlation == "keybinding" ||
+		c.Source == "cli" && c.Correlation == "cli:plugin") {
 		return PopupTarget{}, errEvent
 	}
 	return PopupTarget{c.Workspace, c.Tab, c.Pane}, nil
