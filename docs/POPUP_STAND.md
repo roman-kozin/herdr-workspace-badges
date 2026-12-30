@@ -16,11 +16,7 @@
 
 ## Ручная UX-сцена — одна команда после ревью и отдельного допуска
 
-Из чистого checkout утверждённого коммита, в обычной вкладке Ghostty на Darwin вне Herdr, Python ≥3.11. Подставить полный согласованный SHA checkout в `APPROVED_REVISION`, физический абсолютный путь Herdr 0.9.5 в `PINNED_HERDR`, а путь к **ранее проверенному** профилю `sandbox-exec` с запретом сети, кроме Unix sockets, в `APPROVED_NETWORK_PROFILE`:
-
-```sh
-/usr/bin/sandbox-exec -f "$APPROVED_NETWORK_PROFILE" python3.13 -B scripts/manual_popup.py --herdr "$PINNED_HERDR" --revision "$APPROVED_REVISION" --approved-offline-live
-```
+Актуальный шаблон команды, переменные и обязательные предусловия — в [справочнике стендов](TEST_STANDS.md#действующие-точки-входа).
 
 Флаг — подтверждение условий, не механизм изоляции. Это **не filesystem sandbox**: не вводить личные команды, пути или секреты и не подключать реальные репозитории. [Launcher](../scripts/manual_popup.py) проверяет SHA установленных Herdr и Go до сборки, строит production-бинарник офлайн из `vendor` с приватной telemetry `off`, сверяет checkout, инструменты и входы до/после. Один новый профиль `0700`, приватные config/registry/HOME/XDG/TMPDIR, non-login `/bin/sh`; внешний TUI только attach-only к своему foreground server после проверки обоих endpoints и peer PID. Сцена использует реальные hooks и стандартный sidebar с маркерами Setup: Atlas, независимый Boreal и Atlas-linked на одноразовом локальном Git; без синтетических агентов. Приватный manifest добавляет Refresh и события создания к popup fixture, не устанавливает полный плагин.
 
@@ -67,12 +63,7 @@
 
 Darwin вне Herdr, Python ≥3.11 с `kqueue`, PTY и штатным libproc, установленный Apple Git (из текущего Developer Tools), физические абсолютные пути к доверенным Herdr/Go/Git. Чистый согласованный `HEAD` **после** фиксации стенда. Отдельно обеспечить запрет внешней сети для всего дерева процессов в изолированной среде; флаг лишь подтверждает это предусловие, не включает фильтр. Наблюдение попыток DNS/сетевых вызовов — этап 6. Не запускать на пользовательском профиле. До допуска проверять только `--help` и fakes.
 
-```sh
-/absolute/python3 -E -S -B scripts/check_production_popup.py \
-  --herdr /physical/herdr --go /physical/go --git /physical/developer/usr/bin/git \
-  --revision APPROVED_CLEAN_HEAD --herdr-sha APPROVED_PINNED_BINARY_SHA256 \
-  --approved-offline-live
-```
+Синтаксис для нового отдельно согласованного прогона — в [справочнике стендов](TEST_STANDS.md#остановленный-автоматический-popup).
 
 Стенд использует `/private/tmp/wp-*` (0700, umask 077), отдельные HOME/XDG/TMP/config и allowlist без унаследованных `HERDR_*`. Только явно заданный временный `HERDR_CONFIG_PATH`; нет reload, загрузок, установки или SSH. В A — своя `plugin.link` fixture с заменой только абсолютного пути бинарника, в B — нет регистрации. Для linked-сценария `git init` и пустой commit исключительно в синтетическом репозитории A, без remotes и trust; проектный Git только читается. A/B должны иметь совпадающие публичные IDs, но разные проверенные API/client endpoints. Два attach-only TUI-клиента подключаются к A через отдельные PTY; B — изоляционный контроль, не второй зритель. Вводится только фиксированный синтетический текст. Экранные байты ограничены в памяти, не печатаются и не сохраняются.
 

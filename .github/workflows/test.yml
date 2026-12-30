@@ -1,0 +1,67 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test and compile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOENV: 'off'
+      GOWORK: 'off'
+      GOTOOLCHAIN: local
+      GOPROXY: 'off'
+      GOSUMDB: 'off'
+      CGO_ENABLED: '0'
+    steps:
+      # PRs can change this workflow. The owner must review workflow changes.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version: '1.26.1'
+          cache: false
+      - name: Go tests
+        run: go test -mod=vendor -count=1 ./...
+      - name: Python offline stand tests
+        run: python3 -B -m unittest discover -s scripts -p 'test_*.py'
+      - name: Compile native and cross targets
+        shell: bash
+        run: |
+          # herdr-plugin.toml is authoritative; never execute its data.
+          build=(env GOENV=off GOWORK=off GOTOOLCHAIN=local
+                 GOPROXY=off GOSUMDB=off CGO_ENABLED=0
+                 go build -mod=vendor -trimpath -buildvcs=false -o)
+          package=./cmd/herdr-workspace-badges
+          binary=./herdr-workspace-badges
+          python3 -I -B - "${build[@]}" "$binary" "$package" <<'PY'
+          import sys
+          import tomllib
+
+          with open('herdr-plugin.toml', 'rb') as manifest:
+              declared = tomllib.load(manifest).get('build')
+          if declared != [{'command': sys.argv[1:]}]:
+              sys.exit('CI build differs from herdr-plugin.toml [[build]]')
+          PY
+          GOOS=linux GOARCH=amd64 "${build[@]}" "$binary" "$package"
+          out=$(mktemp -d "${RUNNER_TEMP}/badges-build.XXXXXXXX")
+          # Cross-builds change only GOOS/GOARCH and the output path.
+          for target in linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS="${target%/*}" GOARCH="${target#*/}" \
+              "${build[@]}" "$out/${target/\//-}" "$package"
+          done
