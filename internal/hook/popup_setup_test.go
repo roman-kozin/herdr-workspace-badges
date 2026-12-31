@@ -40,7 +40,7 @@ func TestVerifySetupActionComputesCandidate(t *testing.T) {
 }
 
 func TestPopupSetupFlow(t *testing.T) {
-	for _, mode := range []string{"cancel", "applied", "partial", "failed", "wrong-log", "wrong-candidate", "drift", "compatible", "wrong-peer"} {
+	for _, mode := range []string{"cancel", "applied", "applied-lf", "partial", "failed", "wrong-log", "wrong-candidate", "drift", "compatible", "wrong-peer"} {
 		t.Run(mode, func(t *testing.T) {
 			a, b := popupFixture(t)
 			dir := t.TempDir()
@@ -99,7 +99,11 @@ func TestPopupSetupFlow(t *testing.T) {
 					return obj{"type": "plugin_log_list", "logs": []obj{actual}}, true
 				case "server.reload_config":
 					reloads++
-					return obj{"type": "config_reload", "status": mode, "diagnostics": []string{}}, true
+					status := mode
+					if mode == "applied-lf" {
+						status = "applied"
+					}
+					return obj{"type": "config_reload", "status": status, "diagnostics": []string{}}, true
 				}
 				return nil, false
 			}
@@ -133,16 +137,18 @@ func TestPopupSetupFlow(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			tty := wireTTY{keys: []string{"a", "\r"}}
+			tty := wireTTY{keys: []string{"\r", "\r"}}
 			switch mode {
 			case "compatible", "wrong-peer":
 				tty.keys = []string{"\x1b[H", "\r"}
+			case "applied-lf":
+				tty.keys = []string{"\n", "\r"}
 			case "cancel":
-				tty.keys = []string{"\x1b"}
+				tty.keys = []string{"a", "A", "\x1b"}
 			case "wrong-log", "wrong-candidate":
 				tty.keys = []string{"\r"}
 			case "drift":
-				tty.keys = []string{"a", "\x1b"}
+				tty.keys = []string{"\r", "\n", "\r"}
 				tty.cancel = func() {
 					tty.cancel = nil
 					if err := os.WriteFile(path, append(bytes.Clone(original), []byte("\n[keys]\nprefix = \"ctrl+a\"\n")...), 0600); err != nil {
@@ -178,12 +184,12 @@ func TestPopupSetupFlow(t *testing.T) {
 					t.Fatal("compatible picker invoked Setup")
 				}
 				a.check(t, 1, -1, stateKey, "1:pinned")
-			case "applied", "partial", "failed":
+			case "applied", "applied-lf", "partial", "failed":
 				if calls != 2 || beforeOps != 1 || res != 1 || !bytes.Contains(data, []byte("prefix+f12")) || !bytes.Contains(data, []byte("# keep me")) {
 					t.Fatalf("unexpected result: proof=%d ops=%d reload=%d", calls, beforeOps, res)
 				}
 				want := 1
-				if mode != "applied" {
+				if mode == "partial" || mode == "failed" {
 					want = 0
 				}
 				if len(tty.keys) != want {
@@ -200,8 +206,8 @@ func TestPopupSetupFlow(t *testing.T) {
 				if beforeOps != 0 || writes != 0 || res != 0 || (!bytes.Equal(data, original) && mode != "drift") || bytes.Contains(data, []byte("$wsb_01")) {
 					t.Fatalf("refusal wrote: ops=%d metadata=%d reload=%d", beforeOps, writes, res)
 				}
-				if mode == "drift" && calls != 2 {
-					t.Fatalf("changed preview not reverified: %d calls", calls)
+				if mode == "drift" && (calls != 1 || len(tty.keys) != 1 || !bytes.Contains(data, []byte(`prefix = "ctrl+a"`))) {
+					t.Fatalf("drift did not stop after the original preview: calls=%d remaining keys=%q", calls, tty.keys)
 				}
 			}
 		})
