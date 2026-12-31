@@ -17,14 +17,14 @@ Badges and pins belong to the current Herdr session. A new server process starts
 
 ## Requirements
 
-Herdr 0.9.5 or later on a supported macOS or Linux platform for 64-bit Intel or ARM processors. Windows is not supported.
+Herdr 0.9.5 is the verified baseline, on macOS or Linux for 64-bit Intel or ARM. Automatic Setup uses the verified 0.9.5 contract. Other compatible servers open the picker directly, without checking sidebar configuration or writing TOML. Windows is not supported.
 
 ## Install
 
 The intended installation route is:
 
 ```sh
-herdr plugin install roman-kozin/herdr-workspace-badges
+herdr plugin install roman-kozin/herdr-workspace-badges && herdr plugin action invoke change-badge --plugin herdr-workspace-badges
 ```
 
 You need access to this repository, Git, and a compatible Go toolchain on your `PATH`. Herdr builds the plugin from source as your user, outside a Herdr sandbox, so review the source, manifest, and build command at a revision you trust. You can select a specific revision with `--ref`.
@@ -33,7 +33,11 @@ The owner observed standard installation and successful deregistration by standa
 
 ## Use badges
 
-Open **Change Badge** from Plugin Actions. Use the arrow keys to move, Enter to select, and Esc to cancel without applying a change. The picker needs at least 52 columns × 12 rows.
+Open **Change Badge** from Plugin Actions. If the sidebar rows need setup, review the effects and press **A** to apply or **Esc** to cancel. A complete Setup writes the config, refreshes badges, reloads the same session and closes the popup. Invoke **Change Badge** again to open the picker. Errors and partial results stay visible until you acknowledge them.
+
+The automatic flow uses the reported Herdr 0.9.5 contract on a trusted local server. It verifies the target and proposed config before preview and again after confirmation; it does not authenticate the Herdr binary or make writes atomic against other editors. If the target or rows cannot be verified, use manual Setup. Cancel does not edit your TOML or badge metadata, refresh, or reload. Herdr itself may initialize plugin directories or migrate its legacy plugin config when it runs any Action.
+
+In the picker, use the arrow keys to move, Enter to select, and Esc to cancel. The popup needs at least 52 columns × 12 rows.
 
 - **Pin** your current badge or a free badge to keep it assigned to your Workspace in this session.
 - **Swap** with another Workspace’s automatic badge after confirming. Your Workspace receives the chosen badge as pinned, and your previous badge moves to the other Workspace in automatic mode. You cannot swap with another Workspace’s pinned badge.
@@ -48,7 +52,7 @@ The standalone command `herdr-workspace-badges reset` performs the same session 
 
 ## Keyboard shortcut
 
-There is no default shortcut. After registering **Change Badge**, you can add a key of your choice:
+When setting up sidebar rows, the popup offers `prefix+f12` only when it can verify that the binding is free. If you have existing key settings it leaves them alone. To set a shortcut manually, choose a free key:
 
 ```toml
 [[keys.command]]
@@ -58,9 +62,7 @@ command = "herdr-workspace-badges.change-badge"
 description = "Change Badge"
 ```
 
-Choose a combination that does not conflict with another shortcut. Setup does not add this key binding for you.
-
-## Configure the sidebar
+## Manual Setup
 
 Save a copy of your Herdr configuration before changing it.
 
@@ -92,16 +94,21 @@ For manual adjustment, see the [sidebar examples](docs/SPECIFICATION.md#слот
 
 **Clear** in Plugin Actions and `herdr-workspace-badges clear` hide badges in the selected session while keeping assignments and pins. Use **Refresh** to show them again.
 
-Before removing the plugin:
+Run the following command **inside each affected Herdr session before uninstalling**. Running it removes badge assignments, **including pins**, in that session. There is no second confirmation; the popup only reports the result.
 
-1. Keep a trusted standalone copy of the CLI available for recovery.
-2. Check that `HERDR_SOCKET_PATH` points to the intended Herdr session.
-3. Run `herdr-workspace-badges clear --all` and verify the result.
-4. Remove the plugin using the standard uninstall procedure available with your Herdr version.
+```sh
+herdr plugin action invoke prepare-uninstall --plugin herdr-workspace-badges
+```
 
-`clear --all` removes visible badges and assignment records, including pins, in one session—not across every server. After removal, check for remaining badges or assignment records. A handler that was already running can write after cleanup; retry only after confirming those handlers have exited. If the target, ownership, or result is unclear, stop rather than deleting disputed data. Cleanup leaves your TOML configuration alone.
+Wait for the popup to verify cleanup. Action acceptance is not success. If the popup is missing or reports an unconfirmed result, do not proceed on that basis. Cleanup does not edit TOML or clean other sessions. Pending or new hooks can bring badges back after verification.
 
-Repeat the procedure separately for each affected session.
+After verifying each affected session, remove the plugin from the profile:
+
+```sh
+herdr plugin uninstall herdr-workspace-badges
+```
+
+If you uninstalled first and badges remain, reinstall from a trusted repository revision that contains `prepare-uninstall` (`herdr plugin install --ref <trusted-commit> roman-kozin/herdr-workspace-badges`). This requires repository access, network, Git and Go; hooks can run again before cleanup. Do not run Setup. Use the same cleanup command and wait for its result before uninstalling again. If reinstall is unavailable or undesirable, see [manual cleanup with a standalone CLI](docs/SPECIFICATION.md#ручная-очистка-автономным-cli).
 
 ## Contributing
 

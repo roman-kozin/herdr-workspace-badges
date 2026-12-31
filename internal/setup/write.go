@@ -24,17 +24,18 @@ var (
 // Ops are the filesystem boundaries of the transaction. Validate receives a
 // physical path and the bytes expected at that path.
 type Ops struct {
-	Lstat        func(string) (os.FileInfo, error)
-	ReadFile     func(string) ([]byte, error)
-	CreateTempIn func(dir, pattern string) (*os.File, error)
-	MkdirTemp    func(dir, pattern string) (string, error)
-	Remove       func(string) error
-	Chmod        func(*os.File, os.FileMode) error
-	Rename       func(oldpath, newpath string) error
-	Link         func(oldpath, newpath string) error
-	Fsync        func(*os.File) error
-	SyncDir      func(string) error
-	Validate     func(path string, data []byte) error
+	Lstat         func(string) (os.FileInfo, error)
+	ReadFile      func(string) ([]byte, error)
+	CreateTempIn  func(dir, pattern string) (*os.File, error)
+	MkdirTemp     func(dir, pattern string) (string, error)
+	Remove        func(string) error
+	Chmod         func(*os.File, os.FileMode) error
+	Rename        func(oldpath, newpath string) error
+	Link          func(oldpath, newpath string) error
+	Fsync         func(*os.File) error
+	SyncDir       func(string) error
+	Validate      func(path string, data []byte) error
+	BeforePublish func() error
 }
 
 func RealOps() Ops {
@@ -278,6 +279,13 @@ func (t *Target) Apply(previewInfo os.FileInfo, original []byte, ops Ops, mode M
 	if err != nil {
 		return Result{}, err
 	}
+	return t.applyCandidate(previewInfo, original, candidate, ops)
+}
+
+func (t *Target) applyCandidate(previewInfo os.FileInfo, original, candidate []byte, ops Ops) (_ Result, err error) {
+	if len(candidate) > configLimit {
+		return Result{}, ErrConfigSize
+	}
 	if err := guardFile(previewInfo); err != nil {
 		return Result{}, err
 	}
@@ -331,6 +339,11 @@ func (t *Target) Apply(previewInfo os.FileInfo, original []byte, ops Ops, mode M
 	}
 	if err := tx.step(func() error { return ops.SyncDir(dir) }); err != nil {
 		return Result{}, err
+	}
+	if ops.BeforePublish != nil {
+		if err := ops.BeforePublish(); err != nil {
+			return Result{}, err
+		}
 	}
 	if err := combine(tx.matches(temp, candidate), combine(tx.matches(backup, original), tx.matches(previous, original))); err != nil {
 		keepBackup, tx.uncertain = true, true
@@ -482,6 +495,14 @@ func (t *Target) ApplyCreate(candidate []byte, ops Ops) (_ Result, err error) {
 	}
 	if validation, drift := tx.validate(temp, candidate); validation != nil || drift != nil {
 		return Result{}, combine(validation, drift)
+	}
+	if ops.BeforePublish != nil {
+		if err := ops.BeforePublish(); err != nil {
+			return Result{}, err
+		}
+		if err := tx.matches(temp, candidate); err != nil {
+			return Result{}, err
+		}
 	}
 	if err := tx.step(func() error {
 		err := ops.Link(temp.path, t.path)

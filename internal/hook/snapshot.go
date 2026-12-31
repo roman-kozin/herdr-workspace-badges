@@ -71,10 +71,11 @@ type tab struct {
 	Workspace string `json:"workspace_id"`
 }
 type snapshot struct {
-	spaces map[string]space
-	panes  map[string]pane
-	tabs   map[string]tab
-	focus  PopupTarget
+	version string
+	spaces  map[string]space
+	panes   map[string]pane
+	tabs    map[string]tab
+	focus   PopupTarget
 }
 
 func (e *endpoint) snapshot(ctx context.Context) (snapshot, error) {
@@ -99,7 +100,8 @@ func (e *endpoint) snapshot(ctx context.Context) (snapshot, error) {
 		return snapshot{}, errWire
 	}
 	s := snapshot{
-		spaces: make(map[string]space), panes: make(map[string]pane), tabs: make(map[string]tab),
+		version: r.Version,
+		spaces:  make(map[string]space), panes: make(map[string]pane), tabs: make(map[string]tab),
 		focus: PopupTarget{r.FocusedWorkspace, r.FocusedTab, r.FocusedPane},
 	}
 	for _, w := range r.Workspaces {

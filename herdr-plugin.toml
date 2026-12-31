@@ -1,7 +1,7 @@
 id = "herdr-workspace-badges"
 name = "Herdr Workspace Badges"
 description = "Color-coded sidebar badges for Workspaces and their agents, with a Change Badge popup to pin, swap, or reset badges."
-version = "0.1.1"
+version = "0.1.2"
 min_herdr_version = "0.9.5"
 platforms = ["macos", "linux"]
 
@@ -70,6 +70,24 @@ command = ["./herdr-workspace-badges", "clear"]
 id = "change-badge"
 title = "Change Badge"
 command = ["./herdr-workspace-badges", "change-badge"]
+
+[[actions]]
+id = "verify-setup"
+title = "Verify Setup (internal)"
+command = ["./herdr-workspace-badges", "verify-setup"]
+
+[[actions]]
+id = "prepare-uninstall"
+title = "Prepare Uninstall (CLI only; removes pins)"
+command = ["./herdr-workspace-badges", "prepare-uninstall"]
+
+[[panes]]
+id = "cleanup-result"
+title = "Workspace Badges Cleanup"
+placement = "popup"
+width = 56
+height = 16
+command = ["./herdr-workspace-badges", "cleanup-result"]
 
 [[panes]]
 id = "badge-picker"

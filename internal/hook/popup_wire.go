@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/roman-kozin/herdr-workspace-badges/internal/popup"
+	"github.com/roman-kozin/herdr-workspace-badges/internal/setup"
 )
 
 const (
@@ -82,6 +83,14 @@ func decodePopupBinding(value string) (PopupBinding, error) {
 // ChangeBadge opens at most one popup. The Action's expected peer is its
 // Herdr parent; the picker independently checks that same OS peer over RPC.
 func ChangeBadge(ctx context.Context, env func(string) string, parent int) error {
+	return changeBadge(ctx, env, parent, nil)
+}
+
+func ChangeBadgeWithSetup(ctx context.Context, env func(string) string, lookup func(string) (string, bool), parent int) error {
+	return changeBadge(ctx, env, parent, lookup)
+}
+
+func changeBadge(ctx context.Context, env func(string) string, parent int, lookup func(string) (string, bool)) error {
 	target, err := popupContext(env, false)
 	if err != nil {
 		return err
@@ -107,6 +116,10 @@ func ChangeBadge(ctx context.Context, env func(string) string, parent int) error
 	if _, warn := plan(s, nil); warn {
 		return errUnresolved
 	}
+	if lookup != nil && s.version == "0.9.5" {
+		b.Setup = true
+		b.Config, _ = setup.ServerConfigPath(lookup)
+	}
 	value, err := encodePopupBinding(b)
 	if err != nil {
 		return err
@@ -131,6 +144,14 @@ func ChangeBadge(ctx context.Context, env func(string) string, parent int) error
 }
 
 func RunPicker(ctx context.Context, env func(string) string, tty popup.Terminal) error {
+	return runPicker(ctx, env, tty, nil)
+}
+
+func RunPickerWithSetup(ctx context.Context, env func(string) string, tty popup.Terminal, ops func() (setup.Ops, error)) error {
+	return runPicker(ctx, env, tty, ops)
+}
+
+func runPicker(ctx context.Context, env func(string) string, tty popup.Terminal, ops func() (setup.Ops, error)) error {
 	target, err := popupContext(env, true)
 	if err != nil {
 		return err
@@ -142,6 +163,15 @@ func RunPicker(ctx context.Context, env func(string) string, tty popup.Terminal)
 	session, view, err := OpenPopup(ctx, env("HERDR_SOCKET_PATH"), b, target)
 	if err != nil {
 		return err
+	}
+	if ops != nil && session.expected.version == "0.9.5" {
+		if !b.Setup || b.Config == "" {
+			return showSetupError(tty, "Config target could not be verified.", "Use manual Setup.")
+		}
+		ready, err := session.runSetup(ctx, tty, ops)
+		if err != nil || !ready {
+			return err
+		}
 	}
 	choice, err := popup.Choose(tty, view)
 	if err != nil {

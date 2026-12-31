@@ -24,6 +24,8 @@ type PopupBinding struct {
 	Root       string
 	TargetRole string
 	RootRole   string
+	Setup      bool   `json:",omitempty"`
+	Config     string `json:",omitempty"`
 }
 
 // PopupSession owns the read set shown to the user. It holds no writer lock

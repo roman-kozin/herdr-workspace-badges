@@ -31,14 +31,22 @@ func run(argv []string, env func(string) string, parent int) error {
 func runWithConfigIO(argv []string, env func(string) string, parent int, in io.Reader, out io.Writer, tty func() bool, configOps func() (setup.Ops, error)) error {
 	switch {
 	case len(argv) == 2 && argv[1] == "change-badge":
-		return hook.ChangeBadge(context.Background(), env, parent)
-	case len(argv) == 2 && argv[1] == "badge-picker":
+		return hook.ChangeBadgeWithSetup(context.Background(), env, os.LookupEnv, parent)
+	case len(argv) == 2 && argv[1] == "verify-setup":
+		return hook.VerifySetupAction(context.Background(), env, os.LookupEnv, parent, os.Stdout)
+	case len(argv) == 2 && argv[1] == "prepare-uninstall":
+		return hook.PrepareUninstall(context.Background(), env, parent)
+	case len(argv) == 2 && (argv[1] == "badge-picker" || argv[1] == "cleanup-result"):
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU, syscall.SIGPIPE)
 		defer cancel()
 		resize := make(chan os.Signal, 1)
 		signal.Notify(resize, syscall.SIGWINCH)
 		defer signal.Stop(resize)
-		return hook.RunPicker(ctx, env, popup.NewTTY(ctx, os.Stdin, os.Stdout, resize))
+		terminal := popup.NewTTY(ctx, os.Stdin, os.Stdout, resize)
+		if argv[1] == "cleanup-result" {
+			return hook.ShowCleanupResult(env, terminal)
+		}
+		return hook.RunPickerWithSetup(ctx, env, terminal, configOps)
 	case len(argv) == 2 && argv[1] == "reset":
 		if pluginInvocation(env) {
 			return errors.New("Reset is a manual command, not a plugin invocation")
