@@ -31,6 +31,7 @@ func lookup(m map[string]string) func(string) string {
 }
 
 type wireTTY struct {
+	output                        strings.Builder
 	entered, restored             bool
 	key                           string
 	keys                          []string
@@ -64,7 +65,7 @@ func (t *wireTTY) Write(p []byte) (int, error) {
 	if t.writeErr != nil {
 		return 0, t.writeErr
 	}
-	return len(p), nil
+	return t.output.Write(p)
 }
 
 func TestChangeBadgeOpensOnce(t *testing.T) {

@@ -53,7 +53,7 @@ Use **Refresh** first: it keeps your assignments and pins and only redraws the b
 
 ## Keyboard shortcut
 
-Setup can offer `prefix+f12` when it can confirm the key is free, and it leaves your existing key settings alone. To set it yourself, add this to your Herdr config and pick a key that is not already used:
+During first-time sidebar setup, the popup offers `prefix+f12` if it can verify the shortcut is free and you do not already have a Change Badge shortcut. If it cannot verify that, it leaves your shortcuts alone. To set it yourself, add this to your Herdr config and pick a key that is not already used:
 
 ```toml
 [[keys.command]]

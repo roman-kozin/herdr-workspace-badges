@@ -83,10 +83,13 @@ func (s *PopupSession) runSetup(ctx context.Context, tty popup.Terminal, configO
 	if p.Info == nil {
 		lines = append(lines, "Create the Herdr config file.")
 	}
-	if p.AddsShortcut {
+	switch p.Shortcut {
+	case setup.ShortcutAdd:
 		lines = append(lines, "Add the Change Badge shortcut: prefix+f12.")
-	} else {
-		lines = append(lines, "Shortcut unchanged: existing keys not verified.")
+	case setup.ShortcutPreserve:
+		lines = append(lines, "Keep your existing Change Badge shortcut.")
+	default:
+		lines = append(lines, "Shortcut skipped: prefix+f12 not verified free.")
 	}
 	lines = append(lines, "Refresh badges and reload this session.")
 	apply, err := popup.SetupPrompt(tty, lines, true)
