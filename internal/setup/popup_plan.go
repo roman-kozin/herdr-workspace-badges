@@ -1,10 +1,8 @@
 package setup
 
 import (
-	"bytes"
 	"os"
 
-	"github.com/pelletier/go-toml/v2"
 	"github.com/roman-kozin/herdr-workspace-badges/internal/doctor"
 )
 
@@ -21,7 +19,8 @@ type PopupPlan struct {
 	Info                os.FileInfo
 	Original, Candidate []byte
 	Digest              string
-	Ready, AddsShortcut bool
+	Ready               bool
+	Shortcut            ShortcutDecision
 }
 
 func PlanPopup(path string, ops Ops) (PopupPlan, error) {
@@ -46,15 +45,9 @@ func PlanPopup(path string, ops Ops) (PopupPlan, error) {
 		if len(doctor.CheckTOML(p.Candidate)) != 0 {
 			return PopupPlan{}, ErrAmbiguousDoc
 		}
-		var config map[string]any
-		if err := toml.Unmarshal(p.Candidate, &config); err != nil {
-			return PopupPlan{}, ErrInvalidTOML
-		}
-		// shortcut: custom keys may alias or displace native bindings; skip until their full effective registry can be queried.
-		// The v0.9.5 built-in registry does not bind prefix+f12.
-		if _, customized := config["keys"]; !customized {
-			p.Candidate = append(bytes.Clone(p.Candidate), defaultShortcut...)
-			p.AddsShortcut = true
+		p.Candidate, p.Shortcut, err = shortcutCandidate(p.Candidate)
+		if err != nil {
+			return PopupPlan{}, err
 		}
 	}
 	p.Digest, err = t.Proof(info, data, p.Candidate)

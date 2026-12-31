@@ -40,12 +40,21 @@ func TestVerifySetupActionComputesCandidate(t *testing.T) {
 }
 
 func TestPopupSetupFlow(t *testing.T) {
-	for _, mode := range []string{"cancel", "applied", "applied-lf", "partial", "failed", "wrong-log", "wrong-candidate", "drift", "compatible", "wrong-peer"} {
+	for _, mode := range []string{"cancel", "applied", "applied-lf", "preserve", "skip", "partial", "failed", "wrong-log", "wrong-candidate", "drift", "compatible", "wrong-peer"} {
 		t.Run(mode, func(t *testing.T) {
 			a, b := popupFixture(t)
 			dir := t.TempDir()
 			path := filepath.Join(dir, "config.toml")
-			original := []byte("# keep me\n" + string(setup.StandardSkeleton()))
+			original := []byte("# keep me\n" + string(setup.StandardSkeleton()) + "\n[keys]\nnew_tab = \"prefix+c\"\n")
+			wantEffect := "Add the Change Badge shortcut: prefix+f12."
+			switch mode {
+			case "preserve":
+				original = append(original, []byte("\n[[keys.command]]\nkey = 'prefix+j'\ntype = 'plugin_action'\ncommand = 'change-badge'\n")...)
+				wantEffect = "Keep your existing Change Badge shortcut."
+			case "skip":
+				original = append(original, []byte("\n[[keys.command]]\nkey = 'prefix+F012'\ncommand = 'custom'\n")...)
+				wantEffect = "Shortcut skipped: prefix+f12 not verified free."
+			}
 			if err := os.WriteFile(path, original, 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -100,7 +109,7 @@ func TestPopupSetupFlow(t *testing.T) {
 				case "server.reload_config":
 					reloads++
 					status := mode
-					if mode == "applied-lf" {
+					if mode == "applied-lf" || mode == "preserve" || mode == "skip" {
 						status = "applied"
 					}
 					return obj{"type": "config_reload", "status": status, "diagnostics": []string{}}, true
@@ -151,7 +160,7 @@ func TestPopupSetupFlow(t *testing.T) {
 				tty.keys = []string{"\r", "\n", "\r"}
 				tty.cancel = func() {
 					tty.cancel = nil
-					if err := os.WriteFile(path, append(bytes.Clone(original), []byte("\n[keys]\nprefix = \"ctrl+a\"\n")...), 0600); err != nil {
+					if err := os.WriteFile(path, append(bytes.Clone(original), []byte("\n[[keys.command]]\nkey = \"prefix+F012\"\ncommand = \"custom\"\n")...), 0600); err != nil {
 						t.Error(err)
 					}
 				}
@@ -184,9 +193,19 @@ func TestPopupSetupFlow(t *testing.T) {
 					t.Fatal("compatible picker invoked Setup")
 				}
 				a.check(t, 1, -1, stateKey, "1:pinned")
-			case "applied", "applied-lf", "partial", "failed":
-				if calls != 2 || beforeOps != 1 || res != 1 || !bytes.Contains(data, []byte("prefix+f12")) || !bytes.Contains(data, []byte("# keep me")) {
+			case "applied", "applied-lf", "preserve", "skip", "partial", "failed":
+				if calls != 2 || beforeOps != 1 || res != 1 || !bytes.Contains(data, []byte("$wsb_01")) || !bytes.Contains(data, []byte("# keep me")) {
 					t.Fatalf("unexpected result: proof=%d ops=%d reload=%d", calls, beforeOps, res)
+				}
+				if !strings.Contains(tty.output.String(), wantEffect) {
+					t.Fatalf("preview missing %q", wantEffect)
+				}
+				if mode == "preserve" || mode == "skip" {
+					if bytes.Contains(data, []byte(`key = "prefix+f12"`)) || !bytes.Contains(data, original[bytes.Index(original, []byte("[keys]")):]) {
+						t.Fatal("existing shortcut settings changed")
+					}
+				} else if !bytes.Contains(data, []byte(`key = "prefix+f12"`)) {
+					t.Fatal("previewed shortcut missing")
 				}
 				want := 1
 				if mode == "partial" || mode == "failed" {
@@ -206,7 +225,7 @@ func TestPopupSetupFlow(t *testing.T) {
 				if beforeOps != 0 || writes != 0 || res != 0 || (!bytes.Equal(data, original) && mode != "drift") || bytes.Contains(data, []byte("$wsb_01")) {
 					t.Fatalf("refusal wrote: ops=%d metadata=%d reload=%d", beforeOps, writes, res)
 				}
-				if mode == "drift" && (calls != 1 || len(tty.keys) != 1 || !bytes.Contains(data, []byte(`prefix = "ctrl+a"`))) {
+				if mode == "drift" && (calls != 1 || len(tty.keys) != 1 || !bytes.Contains(data, []byte(`key = "prefix+F012"`))) {
 					t.Fatalf("drift did not stop after the original preview: calls=%d remaining keys=%q", calls, tty.keys)
 				}
 			}

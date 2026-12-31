@@ -147,6 +147,13 @@ func TestNativeValidatorChecksExactPathAndPrivateCwd(t *testing.T) {
 	}
 }
 
+func TestNativeValidatorRejectsAbsentCandidate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "absent.toml")
+	if err := fakeValidator(t, "exit 0\n").ValidatePath(path); !errors.Is(err, ErrValidatorUnavailable) {
+		t.Fatalf("absent candidate: %v", err)
+	}
+}
+
 func TestNativeValidatorFailsClosedOnPathChange(t *testing.T) {
 	for _, mode := range []string{"replace", "remove"} {
 		t.Run(mode, func(t *testing.T) {

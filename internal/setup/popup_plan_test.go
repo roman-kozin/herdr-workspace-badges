@@ -13,7 +13,7 @@ func TestPopupPlanProofAndShortcut(t *testing.T) {
 	path := filepath.Join(dir, "config.toml")
 	ops := RealOps()
 	missing, err := PlanPopup(path, ops)
-	if err != nil || missing.Ready || !missing.AddsShortcut {
+	if err != nil || missing.Ready || missing.Shortcut != ShortcutAdd {
 		t.Fatalf("missing: %+v %v", missing, err)
 	}
 	original := append(StandardSkeleton(), []byte("\n[[keys.command]]\nkey = ['prefix+f12']\ncommand = 'custom'\n")...)
@@ -21,7 +21,7 @@ func TestPopupPlanProofAndShortcut(t *testing.T) {
 		t.Fatal(err)
 	}
 	planned, err := PlanPopup(path, ops)
-	if err != nil || planned.Ready || planned.AddsShortcut || planned.Digest == missing.Digest || !bytes.Contains(planned.Candidate, []byte("command = 'custom'")) {
+	if err != nil || planned.Ready || planned.Shortcut != ShortcutSkip || planned.Digest == missing.Digest || !bytes.Contains(planned.Candidate, []byte("command = 'custom'")) {
 		t.Fatalf("custom keys: %+v %v", planned, err)
 	}
 	denied := errors.New("peer changed")
@@ -38,7 +38,7 @@ func TestPopupPlanProofAndShortcut(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready, err := PlanPopup(path, ops)
-	if err != nil || !ready.Ready || ready.AddsShortcut || !bytes.Equal(ready.Candidate, planned.Candidate) {
+	if err != nil || !ready.Ready || ready.Shortcut != "" || !bytes.Equal(ready.Candidate, planned.Candidate) {
 		t.Fatalf("ready: %+v %v", ready, err)
 	}
 }
