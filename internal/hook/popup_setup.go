@@ -72,66 +72,61 @@ func (s *PopupSession) checkSetup(ctx context.Context, digest string) error {
 // successful setup returns false, closing the popup without entering picker.
 func (s *PopupSession) runSetup(ctx context.Context, tty popup.Terminal, configOps func() (setup.Ops, error)) (bool, error) {
 	const manual = "Use manual Setup; no changes made."
-	for {
-		p, err := setup.PlanPopup(s.binding.Config, setup.RealOps())
-		if err != nil || s.checkSetup(ctx, p.Digest) != nil {
-			return false, showSetupError(tty, "Config target or rows could not be verified.", manual)
-		}
-		if p.Ready {
-			return true, nil
-		}
-		lines := []string{"Add badge markers to sidebar rows.", "Keep your existing settings."}
-		if p.Info == nil {
-			lines = append(lines, "Create the Herdr config file.")
-		}
-		if p.AddsShortcut {
-			lines = append(lines, "Add the Change Badge shortcut: prefix+f12.")
-		} else {
-			lines = append(lines, "Shortcut unchanged: existing keys not verified.")
-		}
-		lines = append(lines, "Refresh badges and reload this session.")
-		apply, err := popup.SetupPrompt(tty, lines, true)
-		if err != nil || !apply {
-			return false, err
-		}
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		current, err := setup.PlanPopup(s.binding.Config, setup.RealOps())
-		if err != nil {
-			return false, showSetupError(tty, "Config changed and cannot be verified.", manual)
-		}
-		if current.Digest != p.Digest {
-			if current.Ready {
-				return false, showSetupError(tty, "Config changed; Setup did not apply.", "Invoke Change Badge again.")
-			}
-			continue
-		}
-		if s.checkSetup(ctx, p.Digest) != nil {
-			return false, showSetupError(tty, "Config target changed after preview.", manual)
-		}
-		ops, err := configOps()
-		if err != nil {
-			return false, showSetupError(tty, "Native config validation unavailable.", manual)
-		}
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		ops.BeforePublish = func() error {
-			ctx, cancel := context.WithTimeout(ctx, time.Second)
-			defer cancel()
-			return s.endpoint.setupSnapshot(ctx)
-		}
-		if _, err := p.Apply(ops); err != nil {
-			switch {
-			case errors.Is(err, setup.ErrRollbackHeld), errors.Is(err, setup.ErrGuardLost), errors.Is(err, setup.ErrPostValidateDrift):
-				return false, showSetupError(tty, "Config update or rollback not confirmed.", "Inspect the config before retrying.")
-			default:
-				return false, showSetupError(tty, "Config update did not complete.", "Refresh and reload were not attempted.")
-			}
-		}
-		return false, s.finishSetup(ctx, tty, p)
+	p, err := setup.PlanPopup(s.binding.Config, setup.RealOps())
+	if err != nil || s.checkSetup(ctx, p.Digest) != nil {
+		return false, showSetupError(tty, "Config target or rows could not be verified.", manual)
 	}
+	if p.Ready {
+		return true, nil
+	}
+	lines := []string{"Add badge markers to sidebar rows.", "Keep your existing settings."}
+	if p.Info == nil {
+		lines = append(lines, "Create the Herdr config file.")
+	}
+	if p.AddsShortcut {
+		lines = append(lines, "Add the Change Badge shortcut: prefix+f12.")
+	} else {
+		lines = append(lines, "Shortcut unchanged: existing keys not verified.")
+	}
+	lines = append(lines, "Refresh badges and reload this session.")
+	apply, err := popup.SetupPrompt(tty, lines, true)
+	if err != nil || !apply {
+		return false, err
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	current, err := setup.PlanPopup(s.binding.Config, setup.RealOps())
+	if err != nil {
+		return false, showSetupError(tty, "Config changed and cannot be verified.", manual)
+	}
+	if current.Digest != p.Digest {
+		return false, showSetupError(tty, "Config changed; Setup did not apply.", "Invoke Change Badge again.")
+	}
+	if s.checkSetup(ctx, p.Digest) != nil {
+		return false, showSetupError(tty, "Config target changed after preview.", manual)
+	}
+	ops, err := configOps()
+	if err != nil {
+		return false, showSetupError(tty, "Native config validation unavailable.", manual)
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	ops.BeforePublish = func() error {
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		return s.endpoint.setupSnapshot(ctx)
+	}
+	if _, err := p.Apply(ops); err != nil {
+		switch {
+		case errors.Is(err, setup.ErrRollbackHeld), errors.Is(err, setup.ErrGuardLost), errors.Is(err, setup.ErrPostValidateDrift):
+			return false, showSetupError(tty, "Config update or rollback not confirmed.", "Inspect the config before retrying.")
+		default:
+			return false, showSetupError(tty, "Config update did not complete.", "Refresh and reload were not attempted.")
+		}
+	}
+	return false, s.finishSetup(ctx, tty, p)
 }
 
 func (s *PopupSession) finishSetup(ctx context.Context, tty popup.Terminal, p setup.PopupPlan) error {

@@ -33,7 +33,7 @@ The owner observed standard installation and successful deregistration by standa
 
 ## Use badges
 
-Open **Change Badge** from Plugin Actions. If the sidebar rows need setup, review the effects and press **A** to apply or **Esc** to cancel. A complete Setup writes the config, refreshes badges, reloads the same session and closes the popup. Invoke **Change Badge** again to open the picker. Errors and partial results stay visible until you acknowledge them.
+Open **Change Badge** from Plugin Actions. If the sidebar rows need setup, review the effects and press **Enter** to apply or **Esc** to cancel. A complete Setup writes the config, refreshes badges, reloads the same session and closes the popup. Invoke **Change Badge** again to open the picker. If the config changes after preview, Setup does not apply; invoke **Change Badge** again. Errors and partial results stay visible until you acknowledge them.
 
 The automatic flow uses the reported Herdr 0.9.5 contract on a trusted local server. It verifies the target and proposed config before preview and again after confirmation; it does not authenticate the Herdr binary or make writes atomic against other editors. If the target or rows cannot be verified, use manual Setup. Cancel does not edit your TOML or badge metadata, refresh, or reload. Herdr itself may initialize plugin directories or migrate its legacy plugin config when it runs any Action.
 

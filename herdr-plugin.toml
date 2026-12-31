@@ -1,7 +1,7 @@
 id = "herdr-workspace-badges"
 name = "Herdr Workspace Badges"
 description = "Color-coded sidebar badges for Workspaces and their agents, with a Change Badge popup to pin, swap, or reset badges."
-version = "0.1.2"
+version = "0.1.3"
 min_herdr_version = "0.9.5"
 platforms = ["macos", "linux"]
 
