@@ -53,6 +53,13 @@ func Preview(original []byte, mode Mode) (candidate []byte, lines []string, err 
 	if len(original) > configLimit {
 		return nil, nil, ErrConfigSize
 	}
+	if mode == ModeSetup {
+		var err error
+		original, err = completeRows(original)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	doc, err := parseDocument(original)
 	if err != nil {
 		return nil, nil, err

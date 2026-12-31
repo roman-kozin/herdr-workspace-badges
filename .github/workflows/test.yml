@@ -20,7 +20,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      BASE_SHA: ${{ github.event.before || github.event.pull_request.base.sha }}
+      BASE_SHA: >-
+        ${{ (github.event_name == 'pull_request'
+             && github.event.pull_request.base.sha)
+            || (github.event_name == 'push' && github.event.before) || '' }}
       TARGET_SHA: ${{ github.sha }}
       GOENV: 'off'
       GOWORK: 'off'
@@ -34,6 +37,49 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check plugin version
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 -I -B - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          import tomllib
+
+          base = os.environ['BASE_SHA']
+          head = os.environ['TARGET_SHA']
+          for sha in (base, head):
+              if re.fullmatch(r'[0-9a-f]{40}', sha):
+                  continue
+              sys.exit('Missing or invalid PR commit SHA')
+
+          def git(*args):
+              return subprocess.check_output(['git', *args])
+
+          def version(sha):
+              manifest = git('show', sha + ':herdr-plugin.toml').decode()
+              value = tomllib.loads(manifest).get('version')
+              part = r'(?:0|[1-9][0-9]*)'
+              if not isinstance(value, str) or not re.fullmatch(
+                  rf'{part}(?:\.{part}){{2}}', value
+              ):
+                  sys.exit('Plugin version must be X.Y.Z')
+              return tuple(map(int, value.split('.')))
+
+          before, after = version(base), version(head)
+          paths = git('diff', '--name-only', '--no-renames', '-z',
+                      base, head, '--').split(b'\0')
+          build_changed = any(
+              p in (b'go.mod', b'go.sum', b'herdr-plugin.toml')
+              or p.startswith(b'vendor/')
+              or (p.startswith((b'cmd/', b'internal/'))
+                  and not p.endswith((b'_test.go', b'.md')))
+              for p in paths
+          )
+          if build_changed and after <= before:
+              sys.exit('Build inputs changed: bump version above PR base')
+          PY
       - name: Detect changes
         id: changes
         shell: bash
@@ -63,7 +109,7 @@ jobs:
           fi
 
           changed="${RUNNER_TEMP}/badges-changed-files.z"
-          if ! git diff --name-only -z "$range" > "$changed"; then
+          if ! git diff --name-only --no-renames -z "$range" > "$changed"; then
             code=true
             exit 0
           fi

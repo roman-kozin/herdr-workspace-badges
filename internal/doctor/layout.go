@@ -40,7 +40,7 @@ func Check(input Input) []Finding {
 			findings = append(findings, Finding{path, key, cause, effect, remedy, override, row, token, rule})
 		}
 		if layout == nil {
-			add("rows", "unavailable", "layout_unchecked", "supply_layout", 0, 0, 0)
+			add("rows", "missing_rows", "layout_unchecked", "supply_layout", 0, 0, 0)
 			return
 		}
 		if len(layout) > 16 {

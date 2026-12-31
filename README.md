@@ -2,7 +2,10 @@
 
 **One Workspace. One badge. All its agents.**
 
-<!-- Add a screenshot of the Herdr sidebar with workspace and agent badges here. -->
+<img src="docs/images/sidebar-badges.png" width="260" alt="Herdr sidebar showing matching colored badges in Spaces and Agents">
+<img src="docs/images/change-badge.png" width="480" alt="Change Badge picker showing colored shapes, numeric slot 33, and a pinned red square">
+
+*Screenshots edited to use neutral demo names.*
 
 ## What it does
 
@@ -26,7 +29,7 @@ herdr plugin install roman-kozin/herdr-workspace-badges
 
 You need access to this repository, Git, and a compatible Go toolchain on your `PATH`. Herdr builds the plugin from source as your user, outside a Herdr sandbox, so review the source, manifest, and build command at a revision you trust. You can select a specific revision with `--ref`.
 
-Standard Herdr install and uninstall have not yet been verified for this plugin. No release or Marketplace listing is promised.
+The owner observed standard installation and successful deregistration by standard uninstall of the 0.1.1 candidate (`b52ce0f`) in a personal Herdr 0.9.5 profile. Uninstall left badge metadata behind; the badges were still visible after reloading the configuration. The first `clear --all` attempt failed without a socket. After verifying the intended session's socket, the standalone CLI ran `clear --all` with exit code 0 and the badges disappeared from view. This does not establish that all pins were removed, that no late writes occurred, or that TOML was restored. No release or Marketplace listing is promised.
 
 ## Use badges
 
@@ -61,7 +64,25 @@ Choose a combination that does not conflict with another shortcut. Setup does no
 
 Save a copy of your Herdr configuration before changing it.
 
-Run `herdr-workspace-badges setup` to add the standard sidebar layout. Review the preview and type `YES` if a change is proposed. Setup then tries to refresh the selected Herdr session.
+Run Setup from a regular terminal pane **inside the Herdr session you want to configure**. For a standard installation, this example uses `jq` to find exactly one managed checkout and checks for the binary and the session socket:
+
+```bash
+setup_badges() {
+  local root
+  root=$(herdr plugin list --json | jq -er '
+    [.result.plugins[] | select(.plugin_id == "herdr-workspace-badges")
+      | .source.managed_path]
+    | select(length == 1) | .[0] | strings | select(startswith("/"))
+  ') || return 1
+  case ${HERDR_SOCKET_PATH:-} in /*) ;; *) return 1 ;; esac
+  [ -S "$HERDR_SOCKET_PATH" ] && [ -f "$root/herdr-workspace-badges" ] &&
+    [ -x "$root/herdr-workspace-badges" ] || return 1
+  "$root/herdr-workspace-badges" setup
+}
+setup_badges
+```
+
+Check that the preview names the intended config file. Type `YES` only if you accept the changes. Setup adds missing standard rows where safe and refreshes the selected session. If the file needs manual adjustment, use the example below and then choose **Refresh** in Plugin Actions. Installation alone does not initialize badges in an already running session. After Setup succeeds, if the sidebar still does not show the badges, run `herdr server reload-config` in the same session to reload its configuration without restarting the panes.
 
 Run `herdr-workspace-badges resetup` on an existing configuration to restore standard badge colors and placement. This can replace custom badge styling. It does not refresh Herdr, change badge assignments, or remove pins.
 
