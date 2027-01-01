@@ -21,14 +21,19 @@ def at(y, x, text):
     return f'\x1b[{y + 1};{x + 1}H{text}'.encode()
 
 
-def frame(mode='list', target=HEADING[0], typed='', *, top=4, clear=True):
-    current, counts = HEADING[1:]
+def frame(mode='list', target=HEADING[0], typed='', *, top=4, clear=True, detail=HEADING[3], cursor=1, menu_tail=None):
+    current, counts = HEADING[1:3]
+    grid = ['        ' + ' '.join(f'[{glyph}]' if row * 8 + col == cursor else f' {glyph} '
+                                 for col in range(1, 9)).rstrip() for row, glyph in enumerate('■▲◆▮')]
+    if menu_tail is None:
+        menu_tail = ['                      33', detail, '    [ Unpin current badge ] (disabled)',
+                     '    [ Reset session badges… ]', screen.MENU]
     body = {
-        'list': ['> Blue ■ #1 / current auto "w1"', screen.MENU],
-        'swap': [screen.SWAP, 'Green ■ #2', *screen.SWAP_WARNING],
-        'reset': ['Reset session: "/synthetic"', counts, screen.LOSS, screen.RESET, '> ' + typed],
+        'list': [*grid, *menu_tail],
+        'swap': [screen.SWAP, 'Other: w2', '', 'Current: ' + current, 'Requested: Green square', *screen.SWAP_WARNING],
+        'reset': ['Reset all badges in this session?', counts, '', screen.LOSS, '', screen.RESET, '> ' + typed],
     }[mode]
-    lines = [screen.HEADER, target, current, *screen.WARNING, *body]
+    lines = [f'{target} · {current}', screen.WARNING, *body]
     width = 90
     border = '┌Change Badge' + '─' * (width - 14) + '┐'
     rows = [border, *('│' + line.ljust(width - 2) + '│' for line in lines),
@@ -39,12 +44,54 @@ def frame(mode='list', target=HEADING[0], typed='', *, top=4, clear=True):
 
 
 class ScreenTests(unittest.TestCase):
+    def test_graphical_grid_keys(self):
+        self.assertEqual(stand.select_graphical(2), stand.HOME + b'\x1b[C' + stand.ENTER)
+        self.assertEqual(stand.select_graphical(10), stand.HOME + stand.DOWN + b'\x1b[C' + stand.ENTER)
+
+    def test_refuses_stale_target_and_wrong_starting_slot(self):
+        s = screen.Screen()
+        s.feed(frame())
+        self.assertTrue(s.ready(*HEADING, 'list', 0))
+        # Age one evidence region at a time; all other parts remain fresh.
+        for row, cols in ((5, slice(16, 18)), (7, slice(24, 27)), (12, slice(16, 50))):
+            with self.subTest(row=row):
+                saved = s.writes[row][cols]
+                s.writes[row][cols] = [0] * len(saved)
+                self.assertFalse(s.ready(*HEADING, 'list', 0))
+                s.writes[row][cols] = saved
+                self.assertTrue(s.ready(*HEADING, 'list', 0))
+        for cursor in (2, 9):
+            s.feed(frame(cursor=cursor))
+            self.assertFalse(s.ready(*HEADING, 'list', 0))
+        s.feed(frame(detail='Green square · Current'))
+        self.assertFalse(s.ready(*HEADING, 'list', 0))
+
+    def test_list_transition_requires_more_than_fresh_footer(self):
+        s = screen.Screen()
+        s.feed(frame())
+        transition = s.clock
+        s.feed(BEGIN + at(15, 16, ' ' + '\x1b[1D' + screen.MENU) + END)
+        self.assertTrue(s.writes[15][16] > transition)
+        self.assertFalse(s.ready(*HEADING, 'list', 0, transition=transition))
+        s.feed(frame())
+        self.assertTrue(s.ready(*HEADING, 'list', 0, transition=transition))
+
+    def test_incomplete_or_reordered_menu_never_ready(self):
+        numeric, detail = ' 33', HEADING[3]
+        unpin, reset = '    [ Unpin current badge ] (disabled)', '    [ Reset session badges… ]'
+        for tail in ([detail, unpin, reset], [numeric, detail, reset], [numeric, detail, unpin],
+                     [numeric, detail, reset, unpin]):
+            with self.subTest(tail=tail):
+                s = screen.Screen()
+                s.feed(frame(menu_tail=[*tail, screen.MENU]))
+                self.assertFalse(s.ready(*HEADING, 'list', 0))
+
     def test_fragmented_utf8_ansi_relative_and_interleaved_clients(self):
         a, b = screen.Screen(), screen.Screen()
         boot = b'\x1b[?1016$p\x1b[?u\x1b[c\x1b[?1049h\x1b[?7l\x1b]2;synthetic\x1b\\\x1b]8;;\x1b\\'
         data = boot + frame()
         data = data.replace(b'Change Badge', b'Change\x1b[1C\x1b[0mBadge', 1)
-        for chunk1, chunk2 in zip_longest(data, boot + frame(target='Target: "w2"')):
+        for chunk1, chunk2 in zip_longest(data, boot + frame(target='w2')):
             if chunk1 is not None:
                 a.feed(bytes((chunk1,)))
             if chunk2 is not None:
@@ -83,14 +130,14 @@ class ScreenTests(unittest.TestCase):
         self.assertFalse(s.ready(*HEADING, 'list', 0))
         self.assertTrue(s.ready(*HEADING, 'reset', 0, transition=transition))
         transition = s.clock
-        update = BEGIN + at(14, 18, 'RE') + END
+        update = BEGIN + at(13, 18, 'RE') + END
         s.feed(update[:-1])
         self.assertFalse(s.ready(*HEADING, 'reset', 0, transition=transition, typed='RE'))
         s.feed(update[-1:])
         self.assertTrue(s.ready(*HEADING, 'reset', 0, transition=transition, typed='RE'))
         transition = s.clock
         self.assertFalse(s.ready(*HEADING, 'reset', 0, transition=transition, typed='RE'))
-        s.feed(BEGIN + at(14, 20, 'SET') + END)
+        s.feed(BEGIN + at(13, 20, 'SET') + END)
         self.assertTrue(s.ready(*HEADING, 'reset', 0, transition=transition, typed='RESET'))
 
 
@@ -126,12 +173,12 @@ class TrialGateTests(unittest.TestCase):
                 if data == b'choose':
                     client.screen.feed(frame('reset', clear=False))
                 else:
-                    client.screen.feed(BEGIN + at(14, 18, 'RE') + END)
+                    client.screen.feed(BEGIN + at(13, 18, 'RE') + END)
 
         def send_b(data):
             if data == b'SET':
                 for client in clients[1:] if variant == 'mixed-stale' else clients:
-                    client.screen.feed(BEGIN + at(14, 20, 'SET') + END)
+                    client.screen.feed(BEGIN + at(13, 20, 'SET') + END)
 
         a.send.side_effect, b.send.side_effect = send_a, send_b
         mixed = variant.startswith('mixed')

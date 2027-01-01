@@ -171,9 +171,8 @@ func TestPopupSwapResetCompete(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		first, second badges.Change
-		want          string
 	}{
-		{"swap first", popupSwap, popupReset, "2:pinned"}, {"reset first", popupReset, popupSwap, "1:auto"},
+		{"swap first", popupSwap, popupReset}, {"reset first", popupReset, popupSwap},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := popupFixture(t)
@@ -187,8 +186,10 @@ func TestPopupSwapResetCompete(t *testing.T) {
 				}
 			}()
 			a.mu.Lock()
+			paused := false
 			a.intercept = func(a *testAPI, method string, _ obj) (any, bool) {
-				if method == "workspace.report_metadata" && a.writes == 1 {
+				if method == "workspace.report_metadata" && !paused {
+					paused = true
 					close(entered)
 					<-release
 				}
@@ -227,11 +228,12 @@ func TestPopupSwapResetCompete(t *testing.T) {
 			if r := <-two; r.changed || !errors.Is(r.err, errStale) {
 				t.Fatalf("second: %+v", r)
 			}
-			a.check(t, 1, -1, stateKey, tc.want)
 			if tc.first.Action == badges.Swap {
+				a.check(t, 1, -1, stateKey, "2:pinned")
 				refreshJournal(t, a, "workspace.report_metadata", "workspace.report_metadata", "pane.report_metadata", "pane.report_metadata", "pane.report_metadata")
 			} else {
-				refreshJournal(t, a, "workspace.report_metadata", "pane.report_metadata", "pane.report_metadata")
+				a.auto(t, 1, 0, 1)
+				a.auto(t, 0, 2)
 			}
 		})
 	}

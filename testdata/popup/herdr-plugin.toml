@@ -10,6 +10,11 @@ id = "change-badge"
 title = "Change Badge"
 command = ["/isolated-fixture/herdr-workspace-badges", "change-badge"]
 
+[[actions]]
+id = "verify-setup"
+title = "Verify Setup (internal)"
+command = ["./herdr-workspace-badges", "verify-setup"]
+
 [[panes]]
 id = "badge-picker"
 title = "Change Badge"

@@ -14,7 +14,7 @@ func check(t *testing.T, expected, current Snapshot, change Change, want map[str
 	t.Helper()
 	before := maps.Clone(current.Workspaces)
 	old := maps.Clone(expected.Workspaces)
-	got, err := Apply(expected, current, change)
+	got, err := ApplyWithChoice(expected, current, change, nil)
 	if want == nil {
 		if err == nil || got != nil {
 			t.Fatalf("wanted refusal, got %v, %v", got, err)
@@ -38,7 +38,7 @@ func TestReconcile(t *testing.T) {
 		for _, id := range order {
 			s.Workspaces[id] = Workspace{State: NewRoot}
 		}
-		want := map[string]Assignment{"w10": {1, Auto}, "keep": {2, Pinned}, "w2": {3, Auto}, "live": {5, Auto}}
+		want := map[string]Assignment{"w10": {9, Auto}, "keep": {2, Pinned}, "w2": {19, Auto}, "live": {5, Auto}}
 		check(t, s, s, action, want)
 		for id, a := range want {
 			s.Workspaces[id] = Workspace{AssignedRoot, a}
@@ -95,7 +95,7 @@ func TestActions(t *testing.T) {
 		{"pin occupied pinned", Change{Pin, "a", 3, true}, nil},
 		{"pin zero", Change{Pin, "a", 0, false}, nil},
 		{"missing target", Change{Unpin, "missing", 0, false}, nil},
-		{"reset", Change{Action: Reset, Confirmed: true}, map[string]Assignment{"a": {1, Auto}, "b": {2, Auto}, "c": {3, Auto}}},
+		{"reset", Change{Action: Reset, Confirmed: true}, map[string]Assignment{"a": {1, Auto}, "b": {10, Auto}, "c": {19, Auto}}},
 		{"reset unconfirmed", Change{Action: Reset}, nil},
 		{"reset with slot", Change{Action: Reset, Slot: 1, Confirmed: true}, nil},
 		{"reconcile with target", Change{Action: Reconcile, Target: "a"}, nil},
@@ -123,7 +123,65 @@ func TestSessionsAndStaleDecision(t *testing.T) {
 	}
 	fresh := Snapshot{"new incarnation", true, map[string]Workspace{"w1": {State: NewRoot}, "w2": {State: NewRoot}}}
 	check(t, a, fresh, action, nil)
-	check(t, fresh, fresh, Change{Action: Reconcile}, map[string]Assignment{"w1": {1, Auto}, "w2": {2, Auto}})
+	check(t, fresh, fresh, Change{Action: Reconcile}, map[string]Assignment{"w1": {1, Auto}, "w2": {10, Auto}})
+}
+
+func TestBalancedChoiceAndNumericFallback(t *testing.T) {
+	for _, last := range []bool{false, true} {
+		used := make(map[int]string)
+		var colors [8]int
+		var shapes [4]int
+		for i := 0; i < 32; i++ {
+			slot := graphical(used, func(n int) int {
+				if last {
+					return n - 1
+				}
+				return 0
+			})
+			if slot < 1 || slot > 32 || used[slot] != "" {
+				t.Fatalf("invalid choice %d after %d allocations", slot, i)
+			}
+			used[slot] = strconv.Itoa(slot)
+			colors[(slot-1)%8]++
+			shapes[(slot-1)/8]++
+			if i == 7 && (colors != [8]int{1, 1, 1, 1, 1, 1, 1, 1} || shapes != [4]int{2, 2, 2, 2}) {
+				t.Fatalf("colors %v shapes %v", colors, shapes)
+			}
+		}
+		ws := map[string]Workspace{"new": {State: NewRoot}, "numeric-pin": assigned(33, Pinned)}
+		for slot, id := range used {
+			ws[id] = assigned(slot, Auto)
+		}
+		s := snapshot(ws)
+		got, err := ApplyWithChoice(s, s, Change{Action: Reconcile}, func(int) int {
+			t.Fatal("numeric allocation must not draw")
+			return 0
+		})
+		if err != nil || got["new"] != (Assignment{34, Auto}) || got["numeric-pin"] != (Assignment{33, Pinned}) {
+			t.Fatalf("assignments %v, error %v", got, err)
+		}
+		delete(ws, "numeric-pin")
+		got, err = ApplyWithChoice(s, s, Change{Action: Reconcile}, nil)
+		if err != nil || got["new"] != (Assignment{33, Auto}) {
+			t.Fatalf("first free numeric assignment: %v, error %v", got, err)
+		}
+	}
+}
+
+func TestGraphicalTieSetWithNumericPin(t *testing.T) {
+	s := snapshot(map[string]Workspace{"pin": assigned(33, Pinned), "new": {State: NewRoot}})
+	for index := range 28 {
+		got, err := ApplyWithChoice(s, s, Change{Action: Reconcile}, func(n int) int {
+			if n != 28 {
+				t.Fatalf("got %d candidates, want 28", n)
+			}
+			return index
+		})
+		want := 8*(index/7) + index%7 + 2
+		if err != nil || got["new"] != (Assignment{want, Auto}) {
+			t.Fatalf("candidate %d: %v, %v; want %d", index, got, err, want)
+		}
+	}
 }
 
 func TestMarker(t *testing.T) {

@@ -5,13 +5,13 @@ import re
 COLS, ROWS = 132, 38
 MAX_BOX_COLS, MAX_BOX_ROWS = COLS * 80 // 100, ROWS * 75 // 100
 LIMIT = 4096
-HEADER = 'Change Badge'
-WARNING = ('Shared tab: keystrokes can mix. Any viewer of', 'this tab can confirm changes, including Reset.')
-MENU = 'Arrows / PgUp / PgDn / Home / End / Enter / Esc'
+WARNING = 'Shared tab: other viewers can also confirm'
+MENU = '↑↓←→ Move   Enter Select   Esc Close'
 SWAP = 'Swap with another automatic assignment?'
 RESET = 'Type RESET, then Enter. Esc cancels.'
 LOSS = 'All pins in this session will be removed.'
-SWAP_WARNING = ('Your old slot goes to the other owner.', 'Press y to confirm; Enter or Esc cancels.')
+SWAP_WARNING = ('You get the requested badge (Pinned).', 'Other gets your current badge (Auto).', '',
+                'y confirms; n, Enter or Esc cancels.')
 # Pinned synthetic fixture only; these narrow symbols appear in its palette/chrome.
 NARROW = frozenset('■▲◆▮●○◉·…←↑→↓↔✓×│─┌┐└┘├┤┬┴┼╭╮╰╯║═╔╗╚╝█▀▄▏▕')
 
@@ -232,7 +232,7 @@ class Screen:
     def modal(self):
         return any(self._boxes(picker=False))
 
-    def ready(self, target, current, counts, mode, epoch, *, transition=None, typed=None):
+    def ready(self, target, current, counts, detail, slot, mode, epoch, *, transition=None, typed=None):
         boxes = list(self._boxes())
         if len(boxes) != 1 or self.committed != self.clock or self.committed <= epoch:
             return False
@@ -246,27 +246,53 @@ class Screen:
             return any(write > since for cell, write in zip(self.cells[y][start:right], self.writes[y][start:right], strict=True)
                        if cell != ' ')
 
-        if ([line(y) for y in range(row, row + 5)] != [HEADER, target, current, *WARNING]
-                or not all(fresh(y, epoch) for y in (row, row + 1))):
+        evidence_epoch = transition if mode == 'list' and transition is not None else epoch
+        if ([line(row), line(row + 1)] != [f'{target} · {current}', WARNING]
+                or not any(write > evidence_epoch for write in self.writes[row][col:col + len(target)])
+                or not fresh(row + 1, epoch)):
             return False
-        body = [line(y) for y in range(row + 5, end)]
-        mode_row = row + 5
+        body = [line(y) for y in range(row + 2, end)]
+        mode_row = row + 2
         if mode == 'list':
             if body.count(MENU) != 1 or any(text in body for text in (SWAP, RESET, LOSS)):
                 return False
             footer = body.index(MENU)
-            if any(body[footer + 1:]) or sum(text.startswith('> ') for text in body[:footer]) != 1:
+            # This fixture has two graphical owners and one free numeric row.
+            if (footer != 8 or body[4].strip() != '33' or body[5] != detail
+                    or body[6] not in ('    [ Unpin current badge ]', '    [ Unpin current badge ] (disabled)')
+                    or body[7] != '    [ Reset session badges… ]'):
+                return False
+            selected = []
+            for i, glyph in enumerate('■▲◆▮'):
+                if i >= footer:
+                    return False
+                marks = list(re.finditer(r'\[?[' + glyph + r']\]?', body[i]))
+                if len(marks) != 8 or re.sub(r'[ ' + glyph + r'\[\]]', '', body[i]):
+                    return False
+                if body[i].count('[') != body[i].count(']'):
+                    return False
+                for j, mark in enumerate(marks):
+                    if mark[0] == f'[{glyph}]':
+                        selected.append((i * 8 + j + 1, i, mark.start()))
+            if (len(selected) != 1 or selected[0][0] != slot or any(body[footer + 1:])
+                    or any(re.search(r'\[[■▲◆▮0-9]+\]|^  > \[ ', text) for text in body[4:footer])):
+                return False
+            _, selected_row, start = selected[0]
+            stamp = self.writes[mode_row + selected_row][col + start:col + start + 3]
+            if max(stamp) <= evidence_epoch or not fresh(mode_row + 5, evidence_epoch):
                 return False
             mode_row += footer
         elif mode == 'swap':
-            if body[0] != SWAP or tuple(body[2:4]) != SWAP_WARNING or any(body[4:]):
+            if (len(body) < 9 or body[0] != SWAP or not body[1].startswith('Other: ')
+                    or body[2:4] != ['', 'Current: ' + current] or not body[4].startswith('Requested: ')
+                    or tuple(body[5:9]) != SWAP_WARNING or any(body[9:])):
                 return False
         elif mode == 'reset':
-            if (not re.fullmatch(r'Reset session: "[^"\n]+"(?:\.\.\.)?', body[0]) or body[1] != counts or
-                    body[2:4] != [LOSS, RESET] or body[4] != ('> ' + (typed or '')).rstrip() or any(body[5:])):
+            if (body[:6] != ['Reset all badges in this session?', counts, '', LOSS, '', RESET]
+                    or len(body) < 7 or body[6] != ('> ' + (typed or '')).rstrip() or any(body[7:])):
                 return False
             if typed is not None:
-                mode_row += 4
+                mode_row += 6
         else:
             return False
         return fresh(mode_row, epoch if transition is None else transition, 2 if typed else 0)

@@ -2,6 +2,7 @@ package hook
 
 import (
 	"maps"
+	"math/rand/v2"
 	"slices"
 
 	"github.com/roman-kozin/herdr-workspace-badges/internal/badges"
@@ -10,6 +11,8 @@ import (
 type patch struct {
 	kind, id string
 	changes  map[string]*string
+	cleanup  bool
+	transfer bool // Set on the first patch of a slot-transfer plan.
 }
 
 func workspaceRoots(s snapshot) (roots map[string]string, primary map[string][]string) {
@@ -37,42 +40,40 @@ func workspaceRoots(s snapshot) (roots map[string]string, primary map[string][]s
 
 // A nil event selects manual Refresh: no event-derived ownership or transitions.
 func plan(s snapshot, e *event) ([]patch, bool) {
-	return planAssignments(s, e, badges.Change{Action: badges.Reconcile})
+	return planWithChoice(s, e, badges.Change{Action: badges.Reconcile}, nil)
 }
 
 func planAssignments(s snapshot, e *event, change badges.Change) ([]patch, bool) {
+	return planWithChoice(s, e, change, rand.IntN)
+}
+
+func planWithChoice(s snapshot, e *event, change badges.Change, choose func(int) int) ([]patch, bool) {
 	refresh := e == nil
-	changingAssignment := change.Action != badges.Reconcile
-	roots, primary := workspaceRoots(s)
+	roots, _ := workspaceRoots(s)
 	assignments := make(map[string]badges.Assignment)
 	input := badges.Snapshot{Session: "validated local endpoint", Complete: true, Workspaces: make(map[string]badges.Workspace)}
-	bad := make(map[string]bool)
 	slots := make(map[int]string)
-	blocked, warning := false, false
+	warning := false
 	for id, w := range s.spaces {
 		k, v, ok := projection(w.Tokens)
 		raw, present := w.Tokens[stateKey]
 		a, valid := parseState(raw)
 		if valid {
-			if other := slots[a.Slot]; other != "" {
-				bad[id], bad[other], blocked = true, true, true
+			if slots[a.Slot] != "" {
+				return nil, true
 			}
 			slots[a.Slot] = id
 		}
-		if refresh && (roots[id] == "" || roots[id] != id && hasReserved(w.Tokens)) {
+		if roots[id] == "" || refresh && roots[id] != id && hasReserved(w.Tokens) {
 			return nil, true
 		}
 		if !ok || present && !valid || !present && k != "" {
-			bad[id] = true
-			blocked = true
-			continue
+			return nil, true
 		}
 		if present {
 			mk, mv := marker(a)
-			if k != "" && (k != mk || v != mv) {
-				bad[id] = true
-				blocked = true
-				continue
+			if k != "" && (k != mk || v != mv) || roots[id] == id && k == "" && len(w.Tokens) >= maxTokens {
+				return nil, true
 			}
 			assignments[id] = a
 			state := badges.AssignedRoot
@@ -115,56 +116,62 @@ func planAssignments(s snapshot, e *event, change badges.Change) ([]patch, bool)
 	closedSource := func(w space) bool {
 		return closedAssignment.Slot > 0 && w.Tree.linked() && w.Tree.Repo == e.closed.Tree.Repo
 	}
+	paneSlots := make(map[string]int)
 	for _, p := range s.panes {
 		if refresh && assignments[roots[p.Workspace]].Slot == 0 && hasReserved(p.Tokens) {
 			return nil, true
 		}
 		if _, present := p.Tokens[stateKey]; present {
-			blocked = true
-		}
-		if roots[p.Workspace] != p.Workspace || assignments[p.Workspace].Slot > 0 || !hasReserved(p.Tokens) {
-			continue
+			return nil, true
 		}
 		k, v, ok := projection(p.Tokens)
-		old := badges.Assignment{}
-		if promoted[p.Workspace] {
-			old = closedAssignment
-		} else if moveCurrent(p) && !bad[roots[e.previousWorkspace]] {
-			old = assignments[roots[e.previousWorkspace]]
+		if !ok || k == "" && len(p.Tokens) >= maxTokens {
+			return nil, true
 		}
-		mk, mv := marker(old)
-		if !ok || old.Slot == 0 || k != mk || v != mv {
-			bad[p.Workspace] = true
-			blocked = true
+		if k == "" {
+			continue
+		}
+		root := roots[p.Workspace]
+		old := []badges.Assignment{assignments[root], assignments[p.Workspace]}
+		if closedSource(s.spaces[p.Workspace]) {
+			old = append(old, closedAssignment)
+		}
+		if moveCurrent(p) {
+			old = append(old, assignments[roots[e.previousWorkspace]])
+		}
+		for _, a := range old {
+			mk, mv := marker(a)
+			if a.Slot > 0 && k == mk && v == mv {
+				paneSlots[p.ID] = a.Slot
+				break
+			}
+		}
+		if paneSlots[p.ID] == 0 {
+			return nil, true
 		}
 	}
 	for id, w := range s.spaces {
-		if roots[id] == id && assignments[id].Slot == 0 && !bad[id] {
+		if roots[id] == id && assignments[id].Slot == 0 {
 			if (!refresh && !e.newRoot(w) && !promoted[id]) || len(w.Tokens) > maxTokens-2 {
-				bad[id] = true
-				blocked = true
-				continue
+				return nil, true
 			}
 			input.Workspaces[id] = badges.Workspace{State: badges.NewRoot}
 		}
 	}
-	result := make(map[string]badges.Assignment)
-	if !blocked {
-		var err error
-		result, err = badges.Apply(input, input, change)
-		if err != nil {
-			return nil, true
-		}
-	} else {
-		// Unknown occupancy blocks allocation/retirement, not safe repairs of
-		// independently consistent live assignments.
-		for id, a := range assignments {
-			if roots[id] == id && !bad[id] {
-				result[id] = a
+	result, err := badges.ApplyWithChoice(input, input, change, choose)
+	if err != nil {
+		return nil, true
+	}
+	transfers := make(map[int]string)
+	if change.Action == badges.Reset || change.Action == badges.Reconcile {
+		for id, a := range result {
+			old := slots[a.Slot]
+			if old != "" && old != id || a.Slot == closedAssignment.Slot {
+				transfers[a.Slot] = id
 			}
 		}
 	}
-	var retire, spaces, panes []patch
+	var cleanup, retire, spaces, panes []patch
 	add := func(list *[]patch, kind, id string, t tokens, want tokens) {
 		changes := make(map[string]*string)
 		size := len(t)
@@ -187,75 +194,54 @@ func planAssignments(s snapshot, e *event, change badges.Change) ([]patch, bool)
 			return
 		}
 		if len(changes) > 0 {
-			*list = append(*list, patch{kind, id, changes})
+			*list = append(*list, patch{kind: kind, id: id, changes: changes})
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(s.spaces)) {
 		w := s.spaces[id]
 		root := roots[id]
-		if bad[id] {
-			continue
-		}
 		if root == id {
 			if a := result[id]; a.Slot > 0 {
 				k, v := marker(a)
 				add(&spaces, "workspace", id, w.Tokens, tokens{stateKey: formatState(a), k: v})
 			}
-		} else if !blocked && assignments[id].Slot > 0 {
+		} else if assignments[id].Slot > 0 {
 			add(&retire, "workspace", id, w.Tokens, nil)
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(s.panes)) {
 		p := s.panes[id]
 		root := roots[p.Workspace]
-		w := s.spaces[p.Workspace]
-		if bad[p.Workspace] || (root != "" && result[root].Slot == 0) {
-			warning = true
-			continue
-		}
-		k, v, ok := projection(p.Tokens)
-		if _, state := p.Tokens[stateKey]; !ok || state {
-			warning = true
-			continue
+		old := paneSlots[id]
+		if recipient := transfers[old]; recipient != "" {
+			// A successor can retain its own promotion evidence, but must not
+			// erase another successor's evidence before that root is committed.
+			promotionEvidence := old == closedAssignment.Slot && promoted[p.Workspace] && assignments[p.Workspace].Slot == 0
+			if promotionEvidence && root != recipient {
+				return nil, true
+			}
+			if !promotionEvidence {
+				key, _, _ := badges.Marker(old)
+				cleanup = append(cleanup, patch{kind: "pane", id: id, changes: map[string]*string{key: nil}, cleanup: true})
+				p.Tokens = maps.Clone(p.Tokens)
+				delete(p.Tokens, key)
+			}
 		}
 		want := make(tokens)
 		if a := result[root]; a.Slot > 0 {
 			key, value := marker(a)
 			want[key] = value
 		}
-		matched := k == "" || want[k] == v && len(want) != 0 && v != ""
-		matches := func(a badges.Assignment) bool { mk, mv := marker(a); return a.Slot > 0 && mk == k && mv == v }
-		if changingAssignment {
-			// A desired marker is not evidence that an existing marker is ours.
-			matched = k == "" || matches(assignments[root])
-		}
-		if !matched && !blocked && root != p.Workspace {
-			matched = matches(assignments[p.Workspace])
-		}
-		if !matched && closedSource(w) {
-			matched = matches(closedAssignment)
-		}
-		if !matched && root == "" {
-			for _, parent := range primary[w.Tree.Repo] {
-				if matches(result[parent]) {
-					matched = true
-					break
-				}
-			}
-		}
-		if !matched && moveCurrent(p) {
-			matched = matches(result[roots[e.previousWorkspace]])
-		}
-		if root == "" {
-			warning = true
-		}
-		if !matched {
-			warning = true
-			continue
-		}
 		add(&panes, "pane", id, p.Tokens, want)
 	}
-	return append(append(retire, spaces...), panes...), blocked || warning
+	if warning {
+		return nil, true
+	}
+	patches := append(append(append(cleanup, retire...), spaces...), panes...)
+	if len(patches) != 0 && len(transfers) != 0 {
+		patches[0].transfer = true
+	}
+	return patches, false
 }
 
 func creationTarget(s snapshot, e event) bool {

@@ -40,9 +40,7 @@ func TestRefreshAssignments(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := []string{"workspace.report_metadata", "workspace.report_metadata", "pane.report_metadata", "pane.report_metadata"}
-			first, next := "1", "2"
 			if mixed {
-				first, next = "2", "4"
 				want = []string{"workspace.report_metadata", "workspace.report_metadata", "workspace.report_metadata", "workspace.report_metadata", "pane.report_metadata", "pane.report_metadata", "pane.report_metadata"}
 				a.check(t, 3, -1, stateKey, "1:pinned")
 				a.check(t, 3, -1, "wsb_01", "■")
@@ -53,13 +51,14 @@ func TestRefreshAssignments(t *testing.T) {
 				a.check(t, 5, -1, "wsb_06", "■")
 				a.check(t, 0, 2, "wsb_01", "■")
 			}
-			a.check(t, 0, -1, stateKey, next+":auto")
-			a.check(t, 1, -1, stateKey, first+":auto")
+			first, next := a.auto(t, 1, 0, 1), a.auto(t, 0)
+			if (first.Slot-1)%8 == (next.Slot-1)%8 || (first.Slot-1)/8 == (next.Slot-1)/8 {
+				t.Fatalf("unbalanced new slots: %v and %v", first, next)
+			}
+			key, _ := marker(first)
 			a.check(t, 1, -1, "foreign", "root")
 			a.check(t, 2, -1, stateKey, "")
-			a.check(t, 2, -1, "wsb_0"+first, "")
-			a.check(t, 0, 0, "wsb_0"+first, "■")
-			a.check(t, 0, 1, "wsb_0"+first, "■")
+			a.check(t, 2, -1, key, "")
 			a.check(t, 0, 1, "foreign", "linked")
 			refreshJournal(t, a, want...)
 			if err := refreshTest(env); err != nil {
@@ -141,7 +140,7 @@ func TestRefreshStaleAndReadback(t *testing.T) {
 					t.Fatalf("got %v", err)
 				}
 				refreshJournal(t, a, "workspace.report_metadata")
-				a.check(t, 0, -1, stateKey, "1:auto")
+				a.auto(t, 0)
 			}
 			a.check(t, 0, -1, "foreign", "late")
 		})

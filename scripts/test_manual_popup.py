@@ -44,7 +44,9 @@ class ManualTests(unittest.TestCase):
         self.assertEqual([(r['on'], r['command']) for r in data['events']],
                          [(e, [binary]) for e in ('workspace.created', 'pane.created', 'worktree.created')])
         self.assertEqual([(r['id'], r['command']) for r in data['actions']],
-                         [('change-badge', [binary, 'change-badge']), ('refresh', [binary, 'refresh'])])
+                         [('change-badge', [binary, 'change-badge']),
+                          ('verify-setup', ['./herdr-workspace-badges', 'verify-setup']),
+                          ('refresh', [binary, 'refresh'])])
         self.assertEqual(data['panes'][0]['command'], [binary, 'badge-picker'])
 
     def test_picker_copy_is_distinct_and_exclusive_to_the_popup_entry(self):
@@ -274,6 +276,7 @@ class ManualTests(unittest.TestCase):
         flow = Mock()
         flow.primary.side_effect = [('a', 'pa'), ('b', 'pb')]
         flow.linked.return_value = (('c', 'pc'), None)
+        flow.ready.side_effect = [1, 10, 1]
         workspaces = {key: {'worktree': {'repo_key': 'repo', 'is_linked_worktree': key == 'c'}} for key in 'abc'}
         with (patch.object(manual, 'git_fixture', return_value=(Path('/fake/repo'), Mock())),
               patch.object(manual, 'primary', flow.primary), patch.object(manual, 'linked', flow.linked),

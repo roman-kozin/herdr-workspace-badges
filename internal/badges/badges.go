@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 )
@@ -70,6 +71,11 @@ type Change struct {
 // fresh map of all live root assignments on success, or nil on refusal. This
 // comparison is not CAS; publishing the result is outside this package.
 func Apply(expected, current Snapshot, change Change) (map[string]Assignment, error) {
+	return ApplyWithChoice(expected, current, change, rand.IntN)
+}
+
+// ApplyWithChoice uses a deterministic representative when choose is nil.
+func ApplyWithChoice(expected, current Snapshot, change Change, choose func(int) int) (map[string]Assignment, error) {
 	if !expected.Complete || !current.Complete || current.Session == "" {
 		return nil, fmt.Errorf("unverified or incomplete snapshot")
 	}
@@ -132,16 +138,24 @@ func Apply(expected, current Snapshot, change Change) (map[string]Assignment, er
 				}
 			}
 		}
-		slot := 1
+		slot, full := 33, false
 		for _, id := range pending {
-			for used[slot] != "" {
-				if slot == math.MaxInt {
-					return nil, fmt.Errorf("slot space exhausted")
-				}
-				slot++
+			selected := 0
+			if !full {
+				selected = graphical(used, choose)
+				full = selected == 0
 			}
-			used[slot] = id
-			result[id] = Assignment{Slot: slot, Mode: Auto}
+			if full {
+				for used[slot] != "" {
+					if slot == math.MaxInt {
+						return nil, fmt.Errorf("slot space exhausted")
+					}
+					slot++
+				}
+				selected = slot
+			}
+			used[selected] = id
+			result[id] = Assignment{Slot: selected, Mode: Auto}
 		}
 	case Pin, Unpin, Swap:
 		if len(pending) != 0 {
@@ -175,6 +189,34 @@ func Apply(expected, current Snapshot, change Change) (map[string]Assignment, er
 		return nil, fmt.Errorf("unknown action")
 	}
 	return result, nil
+}
+
+func graphical(used map[int]string, choose func(int) int) int {
+	var colors [8]int
+	var shapes [4]int
+	for slot := range used {
+		colors[(slot-1)%8]++
+		if slot <= 32 {
+			shapes[(slot-1)/8]++
+		}
+	}
+	var candidates [32]int
+	n, bestColor, bestShape := 0, math.MaxInt, math.MaxInt
+	for slot := 1; slot <= 32; slot++ {
+		c, sh := colors[(slot-1)%8], shapes[(slot-1)/8]
+		if used[slot] != "" || c > bestColor || c == bestColor && sh > bestShape {
+			continue
+		}
+		if c < bestColor || sh < bestShape {
+			n, bestColor, bestShape = 0, c, sh
+		}
+		candidates[n] = slot
+		n++
+	}
+	if n > 1 && choose != nil {
+		return candidates[choose(n)]
+	}
+	return candidates[0]
 }
 
 func Marker(slot int) (key, value string, err error) {

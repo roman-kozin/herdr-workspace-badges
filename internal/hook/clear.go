@@ -34,7 +34,7 @@ func clearPlan(s snapshot, all bool) ([]patch, bool) {
 			if a.Slot == 0 || k != wantKey || v != wantValue {
 				return false
 			}
-			visible = append(visible, patch{kind, id, map[string]*string{k: nil}})
+			visible = append(visible, patch{kind: kind, id: id, changes: map[string]*string{k: nil}})
 		}
 		return true
 	}
@@ -50,7 +50,7 @@ func clearPlan(s snapshot, all bool) ([]patch, bool) {
 			}
 			used[a.Slot], assignments[id] = true, a
 			if all {
-				service = append(service, patch{"workspace", id, map[string]*string{stateKey: nil}})
+				service = append(service, patch{kind: "workspace", id: id, changes: map[string]*string{stateKey: nil}})
 			}
 		}
 		if !project("workspace", id, w.Tokens, assignments[id]) {

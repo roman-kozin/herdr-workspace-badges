@@ -216,6 +216,19 @@ def settle(s, before, phase, events, binary, check, seconds=12, *, burst=False):
             print(f"OBS overlap={'observed' if overlap else 'not-observed'}", flush=True)
 
 
+def graphical_marker(slot):
+    return {f"wsb_{(slot - 1) % 8 + 1:02d}": ("■", "▲", "◆", "▮")[(slot - 1) // 8]}
+
+
+def graphical_auto(tokens):
+    return next((slot for slot in range(1, 33) if tokens.get("wsb_state") == f"{slot}:auto"), None)
+
+
+def balanced_small(slots):
+    valid = [slot for slot in slots if slot is not None]
+    return len(valid) == len(slots) == len({(slot - 1) % 8 for slot in valid}) == len({(slot - 1) // 8 for slot in valid})
+
+
 def expected(data, spaces, panes, *, child=None):
     def index(rows, field):
         result = {r[field]: r for r in rows}
@@ -231,14 +244,22 @@ def expected(data, spaces, panes, *, child=None):
     p = index(data["panes"], "pane_id")
     if w.keys() != spaces.keys() or p.keys() != panes.keys():
         return False
-    return (all(reserved(w[wid]) == ({} if wid == child else {"wsb_state": f"{slot}:auto", f"wsb_{slot:02d}": "■"})
+    resolved = {wid: (slot or graphical_auto(w[wid].get("tokens", {})), control)
+                for wid, (slot, control) in spaces.items()}
+    roots = [slot for wid, (slot, _) in resolved.items() if wid != child]
+    if not balanced_small(roots):
+        return False
+    matches = (all(reserved(w[wid]) == ({} if wid == child else {"wsb_state": f"{slot}:auto", **graphical_marker(slot)})
                 and w[wid].get("tokens", {}).get(CONTROL) == control
                 and w[wid]["pane_count"] == sum(owner == wid for owner, *_ in panes.values())
-                for wid, (slot, control) in spaces.items())
+                for wid, (slot, control) in resolved.items())
             and all((p[pid]["workspace_id"], p[pid]["terminal_id"], p[pid]["tab_id"]) == (wid, terminal, tab)
-                    and reserved(p[pid]) == {f"wsb_{spaces[wid][0]:02d}": "■"}
+                    and reserved(p[pid]) == graphical_marker(resolved[wid][0])
                     and p[pid].get("tokens", {}).get(CONTROL) == control
                     for pid, (wid, terminal, tab, control) in panes.items()))
+    if matches:
+        spaces.update(resolved)
+    return matches
 
 
 def exercise(s, binary):
@@ -252,7 +273,7 @@ def exercise(s, binary):
         p = bench.result_payload(result, "workspace_created", "root_pane")
         wid, pid = w["workspace_id"], p["pane_id"]
         bench.require(wid not in spaces and pid not in panes and p["workspace_id"] == wid, "create-target")
-        spaces[wid] = (slot, None)
+        spaces[wid] = (None, None)
         panes[pid] = (wid, p["terminal_id"], p["tab_id"], None)
         before = settle(s, before, f"create-{slot}", ("workspace.created", "pane.created"),
                         binary, lambda data: expected(data, spaces, panes))
@@ -271,7 +292,7 @@ def exercise(s, binary):
         reply = s.rpc(f"{kind}.report_metadata", {f"{kind}_id": ident, "source": PLUGIN,
                                               "tokens": {CONTROL: "survive"}})
         bench.require(reply["type"] == "ok", "control-write")
-    spaces[src] = (1, "survive")
+    spaces[src] = (spaces[src][0], "survive")
     panes[old] = (src, terminal, p["tab_id"], "survive")
     bench.require(expected(bench.snapshot(s), spaces, panes), "control-readback")
     tab = panes[target][2]
@@ -327,9 +348,9 @@ def exercise_linked(s, binary):
     blank(s)
     repo, verify = git_fixture(s)
     spaces, panes = {}, {}
-    primary, pp = create(s, spaces, panes, 1, repo)
+    primary, pp = create(s, spaces, panes, None, repo)
     before = settle(s, {}, "primary", CREATE, binary, lambda data: expected(data, spaces, panes))
-    independent, ip = create(s, spaces, panes, 2)
+    independent, ip = create(s, spaces, panes, None)
     before = settle(s, before, "independent", CREATE, binary, lambda data: expected(data, spaces, panes))
     control(s, spaces, panes, primary, pp)
     control(s, spaces, panes, independent, ip)
@@ -444,7 +465,7 @@ def refresh_expected(spaces, panes, *, visible=True):
         result = {} if marker is None else {CONTROL: marker}
         if slot is not None:
             if visible:
-                result[f"wsb_{slot:02d}"] = "■"
+                result.update(graphical_marker(slot))
             if workspace:
                 result["wsb_state"] = f"{slot}:auto"
         return result
@@ -454,6 +475,20 @@ def refresh_expected(spaces, panes, *, visible=True):
             "panes": {pid: (wid, terminal, tab, tokens(spaces[wid][0], marker))
                       for pid, (wid, terminal, tab, marker) in panes.items()},
             "tabs": {tab: wid for wid, _, tab, _ in panes.values()}}
+
+
+def learn_refresh(view, spaces, panes, targets):
+    resolved = dict(spaces)
+    for wid in targets:
+        slot = graphical_auto(view["workspaces"].get(wid, (0, {}))[1])
+        if slot is None:
+            return False
+        resolved[wid] = (slot, spaces[wid][1])
+    allocated = [slot for slot, _ in resolved.values() if slot is not None]
+    if not balanced_small(allocated) or view != refresh_expected(resolved, panes):
+        return False
+    spaces.update(resolved)
+    return True
 
 
 def prepare_refresh(s):
@@ -477,7 +512,7 @@ def invoke_refresh(s, binary, before, read, expected_view, *, name="refresh", ex
             and row.get("status") == "running" and row.get("exit_code") is None
             and row.get("error") is None, "refresh-invoke-log")
     after, _, view = wait_refresh_phase(s, before, binary, read, action=key, name=name, expected_code=expected_code)
-    require(view == expected_view, "refresh-action-readback")
+    require(expected_view(view) if callable(expected_view) else view == expected_view, "refresh-action-readback")
     return after
 
 
@@ -488,9 +523,8 @@ def exercise_refresh(s, binary, fixture):
         return refresh_view(bench.snapshot(s))
 
     require(not refresh_logs(s) and read() == refresh_expected(spaces, panes), "refresh-after-link")
-    spaces[wid] = (1, "survive")
+    before = invoke_refresh(s, binary, {}, read, lambda view: learn_refresh(view, spaces, panes, [wid]))
     wanted = refresh_expected(spaces, panes)
-    before = invoke_refresh(s, binary, {}, read, wanted)
     before = invoke_refresh(s, binary, before, read, wanted)
     print("PASS refresh: initial assignment and unchanged repeat", flush=True)
 
@@ -498,21 +532,17 @@ def exercise_refresh(s, binary, fixture):
     before, failures, view = wait_refresh_phase(s, before, binary, read)
     print(f"OBS refresh burst hooks: succeeded={4 - failures} failed-plan-unresolved={failures}", flush=True)
     if not failures:
-        for first, second in ((2, 3), (3, 2)):
-            trial = {**spaces, targets[0]: (first, None), targets[1]: (second, None)}
-            if view == refresh_expected(trial, panes):
-                print("OBS refresh burst readback=match", flush=True)
-                print("SKIP refresh recovery: burst converged without Refresh", flush=True)
-                return
+        if learn_refresh(view, spaces, panes, targets):
+            print("OBS refresh burst readback=match", flush=True)
+            print("SKIP refresh recovery: burst converged without Refresh", flush=True)
+            return
         print("OBS refresh burst readback=mismatch", flush=True)
         raise StandError("refresh-burst-unexpected-readback")
     clean = view == refresh_expected(spaces, panes)
     print(f"OBS refresh burst readback={'clean-empty-targets' if clean else 'unexpected'}", flush=True)
     require(clean, "refresh-burst-unsafe-recovery")
-    for slot, target in enumerate(sorted(targets), 2):
-        spaces[target] = (slot, None)
+    before = invoke_refresh(s, binary, before, read, lambda view: learn_refresh(view, spaces, panes, targets))
     wanted = refresh_expected(spaces, panes)
-    before = invoke_refresh(s, binary, before, read, wanted)
     invoke_refresh(s, binary, before, read, wanted)
     print("PASS refresh recovery: burst assignments and unchanged repeat", flush=True)
 
@@ -524,10 +554,9 @@ def exercise_clear(s, binary, fixture):
         return refresh_view(bench.snapshot(s))
 
     require(not refresh_logs(s) and read() == refresh_expected(spaces, panes), "clear-after-link")
-    spaces[wid] = (1, "survive")
+    before = invoke_refresh(s, binary, {}, read, lambda view: learn_refresh(view, spaces, panes, [wid]))
     marked = refresh_expected(spaces, panes)
     cleared = refresh_expected(spaces, panes, visible=False)
-    before = invoke_refresh(s, binary, {}, read, marked)
     for _ in range(2):
         before = invoke_refresh(s, binary, before, read, cleared, name="clear")
     invoke_refresh(s, binary, before, read, marked)
@@ -565,9 +594,8 @@ def exercise_doctor(s, binary, fixture):
         return refresh_view(bench.snapshot(s))
 
     require(read() == refresh_expected(spaces, panes), "doctor-unmarked-baseline")
-    spaces[wid] = (1, "survive")
+    before = invoke_refresh(s, binary, before, read, lambda view: learn_refresh(view, spaces, panes, [wid]))
     wanted = refresh_expected(spaces, panes)
-    before = invoke_refresh(s, binary, before, read, wanted)
     env = {k: v for k, v in s.env.items() if not k.startswith("HERDR_")}
     env["HERDR_SOCKET_PATH"] = str(s.paths[0])
     for code in (0, 1):
@@ -625,15 +653,15 @@ def exercise_clear_cli(s, binary, fixture):
         return refresh_view(bench.snapshot(s))
 
     require(not refresh_logs(s) and read() == refresh_expected(spaces, panes), "clear-cli-after-link")
-    spaces[wid] = (1, "survive")
+    before = invoke_refresh(s, binary, {}, read, lambda view: learn_refresh(view, spaces, panes, [wid]))
     marked = refresh_expected(spaces, panes)
     visible = refresh_expected(spaces, panes, visible=False)
     empty = refresh_expected({key: (None, marker) for key, (_, marker) in spaces.items()}, panes)
-    before = invoke_refresh(s, binary, {}, read, marked)
     invoke_clear_cli(s, binary, read, visible)
     before = invoke_refresh(s, binary, before, read, marked)
     invoke_clear_cli(s, binary, read, empty, all=True)
-    before = invoke_refresh(s, binary, before, read, marked)
+    before = invoke_refresh(s, binary, before, read, lambda view: learn_refresh(view, spaces, panes, [wid]))
+    marked = refresh_expected(spaces, panes)
     # Positive nonempty evidence immediately before unlink; no target-token seeding.
     require(read() == marked and marked != empty, "clear-cli-before-unlink")
     require(refresh_logs(s) == before, "clear-cli-before-unlink-log")
@@ -653,7 +681,7 @@ def exercise_clear_cli(s, binary, fixture):
 def exercise_burst(s, binary):
     blank(s)
     spaces, panes = {}, {}
-    wid, pid = create(s, spaces, panes, 1)
+    wid, pid = create(s, spaces, panes, None)
     before = settle(s, {}, "base", CREATE, binary, lambda data: expected(data, spaces, panes))
     control(s, spaces, panes, wid, pid)
     require(expected(bench.snapshot(s), spaces, panes), "control-readback")
@@ -667,12 +695,7 @@ def exercise_burst(s, binary):
     targets = [create(s, spaces, panes, None)[0] for _ in range(2)]
 
     def check(data):
-        # Allocation order is not guaranteed by the RPC submission order.
-        for slots in ((2, 3), (3, 2)):
-            trial = {**spaces, **{target: (slot, None) for target, slot in zip(targets, slots, strict=True)}}
-            if expected(data, trial, panes):
-                return expected(bench.snapshot(s), trial, panes)
-        return False
+        return expected(data, spaces, panes) and expected(bench.snapshot(s), spaces, panes)
 
     settle(s, before, "burst", CREATE * len(targets), binary, check, burst=True)
 
@@ -748,8 +771,7 @@ def exercise_startup(s, binary):
         if not all(row[1] for row in restored.values()) or len({row[1] for row in restored.values()}) != len(restored):
             return False
         # Observe both allocated slots without inferring identity from slot or enumeration order.
-        a, b = spaces
-        return any(expected(data, {a: (x, None), b: (y, None)}, restored) for x, y in ((1, 2), (2, 1)))
+        return expected(data, spaces, restored)
 
     settle(s, {}, "startup", ("startup",), binary, check)
 

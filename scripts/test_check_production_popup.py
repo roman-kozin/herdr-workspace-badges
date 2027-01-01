@@ -215,6 +215,33 @@ class TrialTests(unittest.TestCase):
         with self.assertRaises(bench.CheckError):
             stand.fixture_text(source.replace('"badge-picker"]', '"badge-picker", "extra"]'), Path('/fixture/bin'))
 
+    def test_action_waits_for_exact_setup_proof(self):
+        binary = Path('/fixture/bin')
+        action = {'log_id': 'action', 'action_id': stand.ACTION, 'command': [str(binary), stand.ACTION],
+                  'status': 'succeeded', 'exit_code': 0}
+        proof = {'log_id': 'proof', 'action_id': 'verify-setup', 'command': ['./herdr-workspace-badges', 'verify-setup'],
+                 'status': 'running', 'exit_code': None}
+        def journal(*logs):
+            return {'type': 'plugin_log_list', 'logs': list(logs)}
+
+        session = Mock()
+        session.rpc.side_effect = [journal(), {'type': 'plugin_action_invoked', 'log': action}, journal(action),
+                                   journal(action, proof), journal(action, dict(proof, status='succeeded', exit_code=0))]
+        with patch.object(stand.time, 'sleep'):
+            stand.action(session, binary)
+        self.assertEqual(session.rpc.call_count, 5)
+        succeeded = dict(proof, status='succeeded', exit_code=0)
+        for name, busy, proofs in (
+                ('argv', False, [dict(succeeded, command=[str(binary), 'verify-setup'])]),
+                ('failure', False, [dict(proof, status='failed', exit_code=1)]),
+                ('duplicate', False, [succeeded, dict(succeeded, log_id='other')]),
+                ('busy proof', True, [succeeded])):
+            with self.subTest(name=name):
+                row = dict(action, status='failed', exit_code=1, stderr=stand.BUSY_DIAGNOSTIC) if busy else action
+                session.rpc.side_effect = [journal(), {'type': 'plugin_action_invoked', 'log': row}, journal(row, *proofs)]
+                with self.assertRaises(bench.CheckError):
+                    stand.action(session, binary, busy=busy)
+
     def test_no_input_unarmed_or_unready_missing_exit_retains(self):
         for mode, expected_inputs in (('unarmed', 0), ('unready', 0), ('no-note', 1), ('ok', 1)):
             with self.subTest(mode=mode):

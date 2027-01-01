@@ -28,8 +28,7 @@ func TestCreationAndPromotionLimits(t *testing.T) {
 				if err := invoke(env, "workspace.closed", "a", obj{"workspace_id": "a", "workspace": primary}); err != nil {
 					t.Fatal(err)
 				}
-				a.check(t, 0, -1, stateKey, "1:auto")
-				a.check(t, 0, 0, "wsb_01", "■")
+				a.auto(t, 0, 0)
 			case "demote":
 				a.mu.Lock()
 				a.ws[0]["tokens"] = tokens{stateKey: "5:pinned", "wsb_05": "■"}
@@ -39,8 +38,7 @@ func TestCreationAndPromotionLimits(t *testing.T) {
 					t.Fatal(err)
 				}
 				a.check(t, 0, -1, stateKey, "")
-				a.check(t, 1, -1, stateKey, "1:auto")
-				a.check(t, 0, 0, "wsb_01", "■")
+				a.auto(t, 1, 0)
 			case "lost source":
 				moved := obj{"pane": pn("q", "b", "1", tokens{"wsb_05": "■"}), "previous_pane_id": "p", "previous_workspace_id": "a", "closed_workspace_id": "a"}
 				if err := invoke(env, "pane.moved", "b", moved); !errors.Is(err, errUnresolved) {
@@ -78,7 +76,7 @@ func TestPaneDisappearance(t *testing.T) {
 			t.Error(a.writes)
 		}
 		a.mu.Unlock()
-		a.check(t, 0, -1, stateKey, "1:auto")
+		a.auto(t, 0)
 	}
 }
 

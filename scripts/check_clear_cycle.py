@@ -111,24 +111,25 @@ def exercise(a, b, binary):
 
     need(listed(a) is True and listed(b) is True, "cycle-refresh-admission")
     need(not go.refresh_logs(a) and not go.refresh_logs(b), "cycle-initial-logs")
-    bspaces[bwid] = (1, "survive")
+    journal_b = go.invoke_refresh(b, binary, {}, lambda: view(b),
+                                  lambda data: go.learn_refresh(data, bspaces, bpanes, [bwid]))
     baseline_b = go.refresh_expected(bspaces, bpanes)
-    journal_b = go.invoke_refresh(b, binary, {}, lambda: view(b), baseline_b)
 
     def snapshot():
         result = view(a)
         need(view(b) == baseline_b and go.refresh_logs(b) == journal_b, "cycle-b-changed")
         return result
 
-    spaces[wid] = (1, "survive")
-
     def expected(visible=True):
         return go.refresh_expected(spaces, panes, visible=visible)
 
-    logs = go.invoke_refresh(a, binary, {}, snapshot, expected())
+    def learn(data):
+        return go.learn_refresh(data, spaces, panes, [wid])
+
+    logs = go.invoke_refresh(a, binary, {}, snapshot, learn)
     empty = go.refresh_expected({wid: (None, "survive")}, panes)
     go.invoke_clear_cli(a, binary, snapshot, empty, all=True)
-    logs = go.invoke_refresh(a, binary, logs, snapshot, expected())
+    logs = go.invoke_refresh(a, binary, logs, snapshot, learn)
     logs = go.invoke_refresh(a, binary, logs, snapshot, expected(False), name="clear")
     logs = go.invoke_refresh(a, binary, logs, snapshot, expected())
     print("PASS cycle: Go Clear Action and CLI --all isolated to A", flush=True)

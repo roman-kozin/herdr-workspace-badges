@@ -224,7 +224,7 @@ func TestStartupAndEvents(t *testing.T) {
 	if err := startup(env); err != nil {
 		t.Fatal(err)
 	}
-	a.check(t, 0, -1, stateKey, "1:auto")
+	first := a.auto(t, 0, 0)
 	a.check(t, 0, -1, "other", "kept")
 	a.check(t, 1, -1, stateKey, "5:pinned")
 	a.check(t, 0, 1, "wsb_05", "■")
@@ -247,7 +247,10 @@ func TestStartupAndEvents(t *testing.T) {
 	if err := invoke(env, "workspace.created", "c", obj{"workspace": obj{"workspace_id": "c"}}); err != nil {
 		t.Fatal(err)
 	}
-	a.check(t, 2, -1, stateKey, "2:auto")
+	second := a.auto(t, 2, 2)
+	if (first.Slot-1)%8 == (second.Slot-1)%8 {
+		t.Fatal("new root did not use a free color")
+	}
 	// Deliberately skip the split event. The next unrelated hook sees all panes.
 	a.mu.Lock()
 	a.ws[2]["pane_count"] = 2
@@ -256,7 +259,9 @@ func TestStartupAndEvents(t *testing.T) {
 	if err := invoke(env, "pane.agent_status_changed", "b", obj{"pane_id": "q", "workspace_id": "b", "agent_status": "working"}); err != nil {
 		t.Fatal(err)
 	}
-	a.check(t, 0, 3, "wsb_02", "■")
+	if a.auto(t, 2, 2, 3) != second {
+		t.Fatal("existing assignment changed")
+	}
 }
 
 func TestPaneCreationYield(t *testing.T) {
@@ -388,35 +393,39 @@ func TestMoveAndRoles(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.check(t, 1, -1, stateKey, "")
-	a.check(t, 0, 1, "wsb_01", "■")
+	first, source := a.auto(t, 0, 0, 1), a.auto(t, 2, 2)
+	key, value := marker(source)
 	a.mu.Lock()
 	a.ws = append(a.ws, tree(ws("d", 0, nil), "repo", false))
 	a.mu.Unlock()
 	if err := invoke(env, "workspace.created", "d", obj{"workspace": obj{"workspace_id": "d", "worktree": obj{"repo_key": "repo", "is_linked_worktree": false}}}); !errors.Is(err, errUnresolved) {
 		t.Fatal(err)
 	}
-	a.check(t, 0, 1, "wsb_01", "")
-	a.check(t, 3, -1, stateKey, "3:auto")
+	a.check(t, 3, -1, stateKey, "")
+	if a.auto(t, 0, 0, 1) != first {
+		t.Fatal("ambiguity changed the live assignment")
+	}
 	a.mu.Lock()
 	a.ws = a.ws[:3]
 	a.mu.Unlock()
 	if err := invoke(env, "workspace.closed", "d", obj{"workspace_id": "d"}); err != nil {
 		t.Fatal(err)
 	}
-	a.check(t, 0, 1, "wsb_01", "■")
+	a.auto(t, 0, 0, 1)
 	a.mu.Lock()
 	a.ws[2]["pane_count"] = 0
 	a.ws[0]["pane_count"] = 2
-	a.ps[2] = pn("p2", "a", "3", tokens{"wsb_02": "■", "foreign": "stay"})
+	a.ps[2] = pn("p2", "a", "3", tokens{key: value, "foreign": "stay"})
 	a.mu.Unlock()
-	moved := obj{"pane": pn("p2", "a", "3", tokens{"wsb_02": "■"}), "previous_pane_id": "r", "previous_workspace_id": "c"}
+	moved := obj{"pane": pn("p2", "a", "3", tokens{key: value}), "previous_pane_id": "r", "previous_workspace_id": "c"}
 	for i := 0; i < 2; i++ {
 		if err := invoke(env, "pane.moved", "a", moved); err != nil {
 			t.Fatal(err)
 		}
 	}
-	a.check(t, 0, 2, "wsb_01", "■")
-	a.check(t, 0, 2, "wsb_02", "")
+	if a.auto(t, 0, 0, 1, 2) != first {
+		t.Fatal("move changed the destination assignment")
+	}
 	a.check(t, 0, 2, "foreign", "stay")
 }
 

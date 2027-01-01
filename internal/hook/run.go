@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/roman-kozin/herdr-workspace-badges/internal/badges"
 )
 
 var errUnresolved = errors.New("unresolved assignment, projection, role or token capacity; skipped disputed data")
@@ -97,7 +99,9 @@ func runWithYield(env func(string) string, parent int, yield func(context.Contex
 // Refresh handles the validated Plugin Action in one confirmed local session.
 // The caller supplies the intended socket and expected parent PID.
 func Refresh(ctx context.Context, socket string, peer int) error {
-	return manual(ctx, socket, peer, false, true, func(s snapshot) ([]patch, bool) { return plan(s, nil) })
+	return manual(ctx, socket, peer, false, true, func(s snapshot) ([]patch, bool) {
+		return planAssignments(s, nil, badges.Change{Action: badges.Reconcile})
+	})
 }
 
 func manual(ctx context.Context, socket string, peer int, discover, notify bool, planner func(snapshot) ([]patch, bool)) error {
@@ -144,7 +148,9 @@ func (e *endpoint) withLockedSnapshot(ctx context.Context, notify bool, apply fu
 }
 
 func (e *endpoint) reconcile(ctx context.Context, event *event, s snapshot) error {
-	return e.applyPlan(ctx, event, s, func(s snapshot) ([]patch, bool) { return plan(s, event) }, false, false)
+	return e.applyPlan(ctx, event, s, func(s snapshot) ([]patch, bool) {
+		return planAssignments(s, event, badges.Change{Action: badges.Reconcile})
+	}, false, false)
 }
 
 func (e *endpoint) applyPlan(ctx context.Context, event *event, s snapshot, planner func(snapshot) ([]patch, bool), reset, checkFocus bool) error {
@@ -164,10 +170,11 @@ func (e *endpoint) applyPlan(ctx context.Context, event *event, s snapshot, plan
 	}
 	for {
 		patches, warn := planner(s)
-		if event == nil && warn {
+		if warn {
 			return finish(errUnresolved)
 		}
 		restart := false
+		transfer := len(patches) > 0 && patches[0].transfer
 		for _, p := range patches {
 			fresh, err := e.snapshot(ctx)
 			if err != nil {
@@ -192,7 +199,7 @@ func (e *endpoint) applyPlan(ctx context.Context, event *event, s snapshot, plan
 				if readErr != nil {
 					return finish(fmt.Errorf("patch failed; readback unavailable: %w", readErr))
 				}
-				if event != nil && err == rpcError(p.kind+"_not_found") && contains(s, p) && !contains(observed, p) {
+				if event != nil && !transfer && err == rpcError(p.kind+"_not_found") && contains(s, p) && !contains(observed, p) {
 					if replans >= 2 {
 						return finish(errors.New("disappearance replan limit reached"))
 					}
@@ -217,9 +224,6 @@ func (e *endpoint) applyPlan(ctx context.Context, event *event, s snapshot, plan
 			if !equal(s, got) {
 				return finish(errors.New("patch readback differed from expected state"))
 			}
-		}
-		if warn {
-			return finish(errUnresolved)
 		}
 		return nil
 	}

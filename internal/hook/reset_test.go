@@ -37,31 +37,26 @@ func TestResetAssignments(t *testing.T) {
 	if err != nil || !changed {
 		t.Fatalf("changed=%t err=%v", changed, err)
 	}
-	a.check(t, 0, -1, stateKey, "2:auto")
-	a.check(t, 1, -1, stateKey, "1:auto")
-	a.check(t, 1, -1, "wsb_01", "■")
+	oldA, oldB := a.auto(t, 1, 0, 1), a.auto(t, 0, 2)
 	a.check(t, 1, -1, "foreign", "root")
 	a.check(t, 2, -1, stateKey, "")
-	a.check(t, 0, 0, "wsb_01", "■")
-	a.check(t, 0, 1, "wsb_06", "")
-	a.check(t, 0, 1, "wsb_01", "■")
 	a.check(t, 0, 1, "foreign", "pane")
-	a.check(t, 0, 2, "wsb_02", "■")
 	b.check(t, 1, -1, stateKey, "6:pinned")
 	b.check(t, 0, 1, "wsb_06", "■")
 	refreshJournal(t, b)
-	want := []string{"workspace.report_metadata", "workspace.report_metadata", "pane.report_metadata", "pane.report_metadata", "pane.report_metadata"}
-	refreshJournal(t, a, want...)
 	changed, err = ResetCLI(context.Background(), socket, func(roots, pins int) error {
 		if roots != 2 || pins != 0 {
 			t.Fatalf("repeat counts = %d, %d", roots, pins)
 		}
 		return nil
 	})
-	if err != nil || changed {
-		t.Fatalf("noop changed=%t err=%v", changed, err)
+	if err != nil {
+		t.Fatal(err)
 	}
-	refreshJournal(t, a, want...)
+	newA, newB := a.auto(t, 1, 0, 1), a.auto(t, 0, 2)
+	if changed != (newA != oldA || newB != oldB) {
+		t.Fatalf("changed=%t disagrees with assignments", changed)
+	}
 }
 
 func TestResetRefusals(t *testing.T) {

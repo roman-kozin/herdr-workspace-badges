@@ -55,7 +55,7 @@ func makeMenu(v View) (menu, error) {
 	if !ok || (target.State != badges.AssignedRoot && target.State != badges.NewRoot) {
 		return m, errors.New("target is not a live root")
 	}
-	if _, err := badges.Apply(v.Snapshot, v.Snapshot, badges.Change{Action: badges.Reconcile}); err != nil {
+	if _, err := badges.ApplyWithChoice(v.Snapshot, v.Snapshot, badges.Change{Action: badges.Reconcile}, nil); err != nil {
 		return m, errors.New("invalid badge snapshot")
 	}
 	m.names = displayNames(v)

@@ -31,7 +31,7 @@ import popup_screen
 from check_clients import log_events
 from check_hooks import wait_group
 from check_worktrees import linked, primary
-from preview_badges import git_fixture
+from preview_badges import CONTRAST, git_fixture
 
 PROJECT = Path(__file__).resolve().parents[1]
 MANIFEST = PROJECT / 'testdata/popup/herdr-plugin.toml'
@@ -48,6 +48,16 @@ resume_agents_on_restore = false
 key = "prefix+f12"
 type = "plugin_action"
 command = "{PLUGIN}.{ACTION}"
+'''
+
+
+def ready_config():
+    markers = ', '.join(f'{{ token = "$wsb_{i:02}", fg = "{color}" }}' for i, color in enumerate(CONTRAST, 1))
+    return 'onboarding = false\n' + CONFIG + f'''
+[ui.sidebar.spaces]
+rows = [["state_icon", {markers}, "workspace"], ["branch", "git_status"]]
+[ui.sidebar.agents]
+rows = [["state_icon", {markers}, "machine", "workspace", "tab"], ["agent"]]
 '''
 
 
@@ -69,10 +79,11 @@ def fixture_text(source, binary):
     original = tomllib.loads(source)
     go.require(set(original) == {'id', 'name', 'version', 'min_herdr_version', 'platforms', 'actions', 'panes'}
                and original['id'] == PLUGIN and original['min_herdr_version'] == '0.9.5', 'unexpected fixture schema')
-    action_row, = original['actions']
+    action_row, proof = original['actions']
     pane_row, = original['panes']
     placeholder = '/isolated-fixture/herdr-workspace-badges'
     go.require(action_row['id'] == ACTION and action_row['command'] == [placeholder, ACTION]
+               and proof['id'] == 'verify-setup' and proof['command'] == ['./herdr-workspace-badges', 'verify-setup']
                and pane_row['id'] == 'badge-picker' and pane_row['command'] == [placeholder, 'badge-picker']
                and pane_row['placement'] == 'popup' and source.count(json.dumps(placeholder)) == 2,
                'fixture must contain exactly two fixed production argv arrays')
@@ -97,6 +108,11 @@ def repository(git, env, revision):
     for raw in sorted(paths):
         digest.update(raw + b'\0' + physical(PROJECT / os.fsdecode(raw)))
     return digest.hexdigest()
+
+
+def select_graphical(slot):
+    row, col = divmod(slot - 1, 8)
+    return HOME + DOWN * row + b'\x1b[C' * col + ENTER
 
 
 def bounded(predicate, seconds, failure):
@@ -368,6 +384,10 @@ def action(session, binary, client=None, *, busy=False):
     def done():
         logs = entries()
         fresh = logs.keys() - before.keys()
+        proofs = {key for key in fresh if logs[key]['action_id'] == 'verify-setup'}
+        go.require(len(proofs) <= (0 if busy else 1) and all(
+            logs[key]['command'] == ['./herdr-workspace-badges', 'verify-setup'] for key in proofs), 'Setup proof journal drift')
+        fresh -= proofs
         go.require(before.keys() <= logs.keys() and len(fresh) <= 1, 'Action journal drift')
         if not fresh:
             return False
@@ -379,21 +399,30 @@ def action(session, binary, client=None, *, busy=False):
             return False
         go.require((row['status'], row['exit_code']) == (('failed', 1) if busy else ('succeeded', 0)),
                    'unexpected Action outcome')
-        if busy and row['stderr'].strip() != BUSY_DIAGNOSTIC:
-            raise go.StandError('busy rejection not confirmed')
+        if busy:
+            go.require(row['stderr'].strip() == BUSY_DIAGNOSTIC, 'busy rejection not confirmed')
+            return True
+        if not proofs:
+            return False
+        proof = logs[next(iter(proofs))]
+        if proof['status'] == 'running':
+            return False
+        go.require(proof['status'] == 'succeeded' and type(proof['exit_code']) is int
+                   and proof['exit_code'] == 0, 'Setup proof did not succeed')
         return True
 
     bounded(done, 8, 'Action not settled')
 
 
-def picker_heading(root, slots):
+def picker_heading(root, slots, *, label=None):
     go.require(re.fullmatch(r'[A-Za-z0-9:_-]{1,40}', root), 'unsupported fixture workspace ID')
     slot, mode = slots[root]
     go.require(1 <= slot <= 32 and mode in ('auto', 'pinned'), 'unsupported fixture assignment')
-    color = ('Blue', 'Green', 'Orange', 'Purple', 'Yellow', 'Pink', 'Cyan', 'Red')[(slot - 1) % 8]
     shape = ('■', '▲', '◆', '▮')[(slot - 1) // 8]
     pins = sum(kind == 'pinned' for _, kind in slots.values())
-    return f'Target: "{root}"', f'Current: {color} {shape} #{slot} / {mode}', f'Roots: {len(slots)} / Pins: {pins}'
+    color = ('Blue', 'Green', 'Orange', 'Purple', 'Yellow', 'Pink', 'Cyan', 'Red')[(slot - 1) % 8]
+    form = ('square', 'triangle', 'diamond', 'bar')[(slot - 1) // 8]
+    return label or root, f'{shape} {mode.title()}', f'Roots: {len(slots)} / Pins: {pins}', f'{color} {form} · Current', slot
 
 
 class PickerExited(go.StandError):
@@ -426,10 +455,10 @@ def wait_prompt(clients, recipients, heading, epoch, mode, live, *, transition=N
 
 
 def trial(session, binary, clients, lib, name, owner, slots, *, progress, root, opener=None, writer=0, keys=(),
-          prompt=None, change=None, busy=False, disturb=None, mixed=False):
+          prompt=None, change=None, busy=False, disturb=None, mixed=False, reroll=False, label=None):
     progress.stage = 'popup-before'
     original = project(session)
-    heading = picker_heading(root, slots)
+    heading = picker_heading(root, slots, label=label)
     before = [('modal' if c.screen.modal() else 'clear') if c.drain() else 'unknown' for c in clients]
     go.require(before == ['clear', 'clear'], f'prior modal/screen check (client-1={before[0]}, client-2={before[1]})')
     epoch = tuple(c.screen.clock for c in clients)
@@ -537,8 +566,15 @@ def trial(session, binary, clients, lib, name, owner, slots, *, progress, root, 
             raise
     progress.check_cleanup()
     progress.stage = 'popup-readback'
+    observed = project(session)
+    if reroll:
+        drawn = {wid: go.graphical_auto(observed['workspaces'][wid]['tokens'] or {}) for wid in slots}
+        values = [slot for slot in drawn.values() if slot is not None]
+        go.require(len(values) == len(slots) == len({(slot - 1) % 8 for slot in values})
+                   == len({(slot - 1) // 8 for slot in values}), 'Reset slots are not balanced graphical Auto')
+        change = {wid: (slot, 'auto') for wid, slot in drawn.items() if slot is not None}
     expected = original if change is None else assignments(original, change, owner)
-    go.require(project(session) == expected, 'A readback mismatch')
+    go.require(observed == expected, 'A readback mismatch')
     if change is not None:
         slots.update(change)
     print(f'PASS {name}: observed exit and A readback (not RPC attempt evidence)', flush=True)
@@ -600,7 +636,7 @@ def exercise(a, b, binary, lib, guard, git, progress):
         def run(name, **kwargs):
             progress.stage = 'popup-input-integrity'
             guard()
-            trial(a, binary, clients, lib, name, owner, slots, progress=progress, root=root, **kwargs)
+            trial(a, binary, clients, lib, name, owner, slots, progress=progress, root=root, label='primary', **kwargs)
             progress.check_cleanup()
             progress.stage = 'popup-readback-b'
             go.require(project(b) == baseline_b, 'B readback changed')
@@ -610,25 +646,25 @@ def exercise(a, b, binary, lib, guard, git, progress):
         progress.stage = 'popup-scenarios'
         run('Action / Esc list', keys=((0, ESC),))
         run('keybind / busy / first picker Esc', opener=0, busy=True, keys=((1, ESC),))
-        run('swap Esc at confirmation', keys=((0, DOWN + ENTER), (0, ESC)), prompt=SWAP)
-        run('swap decline', keys=((0, DOWN + ENTER), (0, b'n')), prompt=SWAP)
-        reset = END + UP + ENTER
+        run('swap Esc at confirmation', keys=((0, select_graphical(2)), (0, ESC)), prompt=SWAP)
+        run('swap decline', keys=((0, select_graphical(2)), (0, b'n')), prompt=SWAP)
+        reset = END + DOWN * 2 + ENTER
         run('reset Esc at confirmation', keys=((0, reset), (0, ESC)), prompt=RESET)
         run('reset decline', keys=((0, reset), (0, b'R' + ENTER)), prompt=RESET)
         focus(a, child)
         run('linked Pin A opens/B confirms', opener=0, writer=1, keys=((1, ENTER),), change={**slots, root: (1, 'pinned')})
-        run('linked Unpin B opens/A confirms', opener=1, keys=((0, END + UP + UP + ENTER),), change={**slots, root: (1, 'auto')})
-        run('Swap B opens/A confirms', opener=1, keys=((1, HOME + DOWN + ENTER), (0, b'y')), prompt=SWAP,
+        run('linked Unpin B opens/A confirms', opener=1, keys=((0, END + DOWN + ENTER),), change={**slots, root: (1, 'auto')})
+        run('Swap B opens/A confirms', opener=1, keys=((1, select_graphical(2)), (0, b'y')), prompt=SWAP,
             change={root: (2, 'pinned'), control: (1, 'auto')})
         run('Swap A opens/B confirms', opener=0, writer=1, keys=((0, HOME + ENTER), (1, b'y')), prompt=SWAP,
             change={root: (1, 'pinned'), control: (2, 'auto')})
-        reset_slots = {wid: (i, 'auto') for i, wid in enumerate(sorted(slots), 1)}
         run('Reset A opens / mixed A+B input', opener=0, keys=((0, reset), (0, b'RE'), (1, b'SET'), (1, ENTER)),
-            prompt=RESET, change=reset_slots, mixed=True)
-        run('linked Pin B opens/A confirms', opener=1, keys=((0, HOME + DOWN * 2 + ENTER),),
-            change={**slots, root: (3, 'pinned')})
+            prompt=RESET, reroll=True, mixed=True)
+        free = next(slot for slot in range(1, 33) if (slot, 'auto') not in slots.values())
+        run('linked Pin B opens/A confirms', opener=1, keys=((0, select_graphical(free)),),
+            change={**slots, root: (free, 'pinned')})
         run('Reset B opens/A confirms', opener=1, keys=((1, reset), (0, b'RESET' + ENTER)),
-            prompt=RESET, change=reset_slots)
+            prompt=RESET, reroll=True)
 
         def shift(before):
             focus(a, control)
@@ -727,7 +763,7 @@ def run(args, progress):
             env = go.profile_env(folder)
             config = folder / 'c/herdr/config.toml'
             config.parent.mkdir(mode=0o700)
-            config.write_text(CONFIG, encoding='ascii')
+            config.write_text(ready_config(), encoding='ascii')
             env.update(HERDR_CONFIG_PATH=str(config), GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0',
                        GIT_CEILING_DIRECTORIES=str(folder), LC_ALL='C')
             profiles.append((folder, env, config))

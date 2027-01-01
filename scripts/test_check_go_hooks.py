@@ -154,7 +154,7 @@ class ResetTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_driver(self):
-        for fault in ('ok', 'code', 'stdout', 'stderr', 'b-drift', 'toml-drift', 'interrupt'):
+        for fault in ('ok', 'reroll', 'code', 'stdout', 'stderr', 'b-drift', 'toml-drift', 'interrupt'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 config = root / 'c/herdr/config.toml'
@@ -194,13 +194,17 @@ class ResetTests(unittest.TestCase):
                     if fault == 'interrupt':
                         raise go.bench.CheckError('interrupted')
                     if i == 1:
-                        views[1] = reset.expected({'w2': (2, 'survive'), 'w10': (1, 'survive')}, panes)
+                        views[1] = reset.expected({'w2': (10, 'survive'), 'w10': (1, 'survive')}, panes)
+                    if i == 2 and fault == 'reroll':
+                        views[1] = reset.expected({'w2': (28, 'survive'), 'w10': (19, 'survive')}, panes)
                     if fault == 'b-drift':
                         views[2] = {}
                     if fault == 'toml-drift':
                         config.write_bytes(b'changed')
                     result = ('badges: Reset cancelled; no metadata written', 'Reset complete.',
                               'Reset complete: no changes needed.')[i]
+                    if i == 2 and fault == 'reroll':
+                        result = 'Reset complete.'
                     stderr = (f'Reset target: {json.dumps(str(a.paths[0]))}\n'
                               f'Workspace roots: 2; pinned: {int(i < 2)}\n'
                               'All pins in this session will be removed. Type RESET to continue:\n'
@@ -212,7 +216,7 @@ class ResetTests(unittest.TestCase):
                       patch.object(go.bench, 'snapshot', side_effect=lambda s, views=views: views[s.process.pid]),
                       patch.object(go, 'refresh_view', side_effect=lambda v: v),
                       patch.object(reset, 'invoke', side_effect=invoke), contextlib.redirect_stdout(io.StringIO())):
-                    if fault == 'ok':
+                    if fault in ('ok', 'reroll'):
                         reset.exercise(a, b, BINARY, reset.time.monotonic() + 10)
                         self.assertEqual(calls, [0, 1, 2])
                     else:
@@ -408,7 +412,7 @@ class Session:
         wid = f'w{len(self.spaces) + 1}'
         w = {'workspace_id': wid, 'label': label, 'pane_count': 0, 'tokens': {}}
         self.spaces.append(w)
-        self.slots[wid] = len(self.spaces)
+        self.slots[wid] = 1 + 9 * (len(self.spaces) - 1)
         return {'workspace': w, 'root_pane': self.pane(wid)}
 
     def pane(self, wid):
@@ -448,10 +452,10 @@ class Session:
                 wid = w['workspace_id']
                 if wid != self.child:
                     slot = self.slots[wid]
-                    w['tokens'].update(wsb_state=f'{slot}:auto', **{f'wsb_{slot:02d}': '■'})
+                    w['tokens'].update(wsb_state=f'{slot}:auto', **go.graphical_marker(slot))
             for p in data['panes']:
                 slot = self.slots[p['workspace_id']]
-                p['tokens'][f'wsb_{slot:02d}'] = '■'
+                p['tokens'].update(go.graphical_marker(slot))
         return data
 
     def launch(self):
@@ -632,6 +636,12 @@ class RefreshSession(Session):
 
 
 class RefreshTests(unittest.TestCase):
+    def test_readback_rejects_repeated_shape(self):
+        spaces = {'a': (None, None), 'b': (None, None)}
+        view = go.refresh_expected({'a': (1, None), 'b': (2, None)}, {})
+        self.assertFalse(go.learn_refresh(view, spaces, {}, spaces))
+        self.assertEqual(spaces, {'a': (None, None), 'b': (None, None)})
+
     def exercise(self, mode):
         self.session = RefreshSession(mode)
         tick = iter(i / 10 for i in range(500))

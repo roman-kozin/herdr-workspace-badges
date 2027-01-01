@@ -171,20 +171,23 @@ def exercise(a, b, binary, deadline, *, pty=False):
                and read() == (before_a, before_b), 'reset-fixture-readback')
     collision = bool(spaces.keys() & bs.keys() and panes.keys() & bp.keys())
     print(f"{'PASS' if collision else 'SKIP'} Reset A/B ID collision", flush=True)
-    slots = {wid: (slot, spaces[wid][1]) for slot, wid in enumerate(sorted(spaces), 1)}
-    after_a = expected(slots, panes)
-    for text, code, pins, result, want in (
-        ('NO', 1, 1, 'badges: Reset cancelled; no metadata written', before_a),
-        ('RESET', 0, 1, 'Reset complete.', after_a),
-        ('RESET', 0, 0, 'Reset complete: no changes needed.', after_a),
-    ):
+    previous = before_a
+    for text, code, pins in (('NO', 1, 1), ('RESET', 0, 1), ('RESET', 0, 0)):
         prompt = prompt_bytes(a.paths[0], pins)
         if pty:
             actual, stdout, stderr = invoke(a, binary, deadline, prompt=prompt, reply=(text + '\n').encode())
         else:
             print(f'Type {text} and press Enter after the prompt.', flush=True)
             actual, stdout, stderr = invoke(a, binary, deadline)
+        view, other = read()
+        go.require(other == before_b, 'reset-readback-B')
+        if code:
+            go.require(view == before_a, 'reset-cancel-readback')
+            result = 'badges: Reset cancelled; no metadata written'
+        else:
+            go.require(go.learn_refresh(view, spaces, panes, spaces), 'reset-readback-A')
+            result = 'Reset complete: no changes needed.' if view == previous else 'Reset complete.'
         go.require((actual, stdout, stderr) == (code, b'', prompt + (result + '\n').encode()), 'reset-cli-contract')
-        go.require(read() == (want, before_b), 'reset-readback')
+        previous = view
         print(f'PASS {result}', flush=True)
     print('PASS Reset readback: A assignments, B isolation, shared TOML and registry', flush=True)

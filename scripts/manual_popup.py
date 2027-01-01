@@ -203,7 +203,7 @@ def attach_observed(session, picker):
     return watcher
 
 
-def ready_marker(session, workspace, pane, slot, *, linked_to=None):
+def ready_marker(session, workspace, pane, slot=None, *, linked_to=None):
     def markers(row):
         return {key: value for key, value in (row['tokens'] or {}).items() if key.startswith('wsb_')}
 
@@ -211,24 +211,30 @@ def ready_marker(session, workspace, pane, slot, *, linked_to=None):
         view = popup.project(session)
         space = markers(view['workspaces'][workspace])
         parent = space if linked_to is None else markers(view['workspaces'][linked_to])
-        marker = {f'wsb_{slot:02d}': '■'}
+        actual = hooks.graphical_auto(parent)
+        if actual is None or slot is not None and actual != slot:
+            return None
+        marker = hooks.graphical_marker(actual)
         target = view['panes'][pane]
-        return (parent == (marker | {'wsb_state': f'{slot}:auto'}) and (linked_to is None or not space)
-                and target['workspace_id'] == workspace and markers(target) == marker)
+        if (parent == (marker | {'wsb_state': f'{actual}:auto'}) and (linked_to is None or not space)
+                and target['workspace_id'] == workspace and markers(target) == marker):
+            return actual
+        return None
 
-    popup.bounded(ready, 12, 'fixture hook markers not ready')
+    return popup.bounded(ready, 12, 'fixture hook markers not ready')
 
 
 def seed(session):
     repo, verify = git_fixture(session)
     atlas, pane = primary(session, repo, 'Atlas')
-    ready_marker(session, atlas, pane, 1)
+    atlas_slot = ready_marker(session, atlas, pane)
     control = session.root / 'control'
     control.mkdir(mode=0o700)
     boreal, pane = primary(session, control, 'Boreal')
-    ready_marker(session, boreal, pane, 2)
+    boreal_slot = ready_marker(session, boreal, pane)
+    bench.require(hooks.balanced_small([atlas_slot, boreal_slot]), 'fixture badges not balanced')
     (child, pane), _ = linked(session, atlas, verify, 'Atlas-linked')
-    ready_marker(session, child, pane, 1, linked_to=atlas)
+    ready_marker(session, child, pane, atlas_slot, linked_to=atlas)
     workspaces = popup.project(session)['workspaces']
     parent, member = (workspaces[wid]['worktree'] for wid in (atlas, child))
     bench.require(set(workspaces) == {atlas, boreal, child}
