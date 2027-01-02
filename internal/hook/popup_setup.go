@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/roman-kozin/herdr-workspace-badges/internal/badges"
 	"github.com/roman-kozin/herdr-workspace-badges/internal/popup"
 	"github.com/roman-kozin/herdr-workspace-badges/internal/setup"
 )
@@ -70,8 +72,20 @@ func (s *PopupSession) checkSetup(ctx context.Context, digest string) error {
 
 // runSetup returns ready only on entry with already configured rows. A
 // successful setup returns false, closing the popup without entering picker.
-func (s *PopupSession) runSetup(ctx context.Context, tty popup.Terminal, configOps func() (setup.Ops, error)) (bool, error) {
+func sharesAllocationTarget(target, dir string) bool {
+	if !strings.EqualFold(filepath.Base(target), "config.toml") || !filepath.IsAbs(dir) {
+		return false
+	}
+	plugin, e1 := os.Stat(dir)
+	herdr, e2 := os.Stat(filepath.Dir(target))
+	return e1 == nil && e2 == nil && os.SameFile(plugin, herdr)
+}
+
+func (s *PopupSession) runSetup(ctx context.Context, tty popup.Terminal, configOps func() (setup.Ops, error), allocationDir string) (bool, error) {
 	const manual = "Use manual Setup; no changes made."
+	if sharesAllocationTarget(s.binding.Config, allocationDir) {
+		return false, showSetupError(tty, "Herdr and plugin allocation configs must be separate.")
+	}
 	p, err := setup.PlanPopup(s.binding.Config, setup.RealOps())
 	if err != nil || s.checkSetup(ctx, p.Digest) != nil {
 		return false, showSetupError(tty, "Config target or rows could not be verified.", manual)
@@ -117,14 +131,42 @@ func (s *PopupSession) runSetup(ctx context.Context, tty popup.Terminal, configO
 		return false, ctx.Err()
 	}
 	ops.BeforePublish = func() error {
+		if sharesAllocationTarget(s.binding.Config, allocationDir) {
+			return errStale
+		}
 		ctx, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
-		return s.endpoint.setupSnapshot(ctx)
+		current, err := s.endpoint.snapshot(ctx)
+		if err != nil {
+			return err
+		}
+		if current.version != "0.9.5" || !s.binding.matches(current) {
+			return errStale
+		}
+		var allocationErr error
+		if _, warn := planWithChoice(current, nil, badges.Change{Action: badges.Reconcile}, nil, func() (bool, error) {
+			if s.endpoint.allocation == nil {
+				return false, nil
+			}
+			mode, err := s.endpoint.allocation()
+			allocationErr = err
+			return mode, err
+		}); warn {
+			if allocationErr != nil {
+				return allocationErr
+			}
+			return errUnresolved
+		}
+		return nil
 	}
 	if _, err := p.Apply(ops); err != nil {
 		switch {
 		case errors.Is(err, setup.ErrRollbackHeld), errors.Is(err, setup.ErrGuardLost), errors.Is(err, setup.ErrPostValidateDrift):
 			return false, showSetupError(tty, "Config update or rollback not confirmed.", "Inspect the config before retrying.")
+		case err == errAllocation:
+			return false, showSetupError(tty, "Invalid or unavailable plugin allocation config.", "Check plugin config.toml before retrying.")
+		case errors.Is(err, errAllocation):
+			return false, showSetupError(tty, "Allocation config refused; cleanup not confirmed.", "Inspect the config and temporary files before retrying.")
 		default:
 			return false, showSetupError(tty, "Config update did not complete.", "Refresh and reload were not attempted.")
 		}
@@ -146,6 +188,9 @@ func (s *PopupSession) finishSetup(ctx context.Context, tty popup.Terminal, p se
 		return s.endpoint.reconcile(ctx, nil, current)
 	})
 	if err != nil {
+		if errors.Is(err, errAllocation) {
+			return showSetupError(tty, "Config written; Refresh refused allocation config.", "Check plugin config.toml; reload was not attempted.")
+		}
 		return showSetupError(tty, "Config written; Refresh did not complete.", "Reload was not attempted.")
 	}
 	current, info, err := p.Target.Read(setup.RealOps())

@@ -289,10 +289,11 @@ class Screen:
                 return False
         elif mode == 'reset':
             if (body[:6] != ['Reset all badges in this session?', counts, '', LOSS, '', RESET]
-                    or len(body) < 7 or body[6] != ('> ' + (typed or '')).rstrip() or any(body[7:])):
+                    or len(body) < 8 or body[6] != 'Allocation: random'
+                    or body[7] != ('> ' + (typed or '')).rstrip() or any(body[8:])):
                 return False
             if typed is not None:
-                mode_row += 6
+                mode_row += 7
         else:
             return False
         return fresh(mode_row, epoch if transition is None else transition, 2 if typed else 0)

@@ -39,8 +39,33 @@ func TestVerifySetupActionComputesCandidate(t *testing.T) {
 	}
 }
 
+func TestPopupSetupRejectsMissingSharedConfigTarget(t *testing.T) {
+	dir := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"config.toml", "Config.toml"} {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(alias, name)
+			s := PopupSession{binding: PopupBinding{Config: file}}
+			tty := wireTTY{keys: []string{"\r"}}
+			ready, err := s.runSetup(context.Background(), &tty, func() (setup.Ops, error) {
+				t.Fatal("shared target reached Setup writer")
+				return setup.Ops{}, nil
+			}, dir)
+			if ready || err != nil || !strings.Contains(tty.output.String(), "must be separate") {
+				t.Fatalf("shared target refusal: %v %v %q", ready, err, tty.output.String())
+			}
+			if _, err := os.Lstat(file); !os.IsNotExist(err) {
+				t.Fatalf("allocation file should remain absent: %v", err)
+			}
+		})
+	}
+}
+
 func TestPopupSetupFlow(t *testing.T) {
-	for _, mode := range []string{"cancel", "applied", "applied-lf", "preserve", "skip", "partial", "failed", "wrong-log", "wrong-candidate", "drift", "compatible", "wrong-peer"} {
+	for _, mode := range []string{"cancel", "applied", "applied-lf", "preserve", "skip", "partial", "failed", "wrong-log", "wrong-candidate", "drift", "compatible", "wrong-peer", "allocation refused", "allocation cleanup", "allocation after publish", "allocation sequential"} {
 		t.Run(mode, func(t *testing.T) {
 			a, b := popupFixture(t)
 			dir := t.TempDir()
@@ -109,7 +134,7 @@ func TestPopupSetupFlow(t *testing.T) {
 				case "server.reload_config":
 					reloads++
 					status := mode
-					if mode == "applied-lf" || mode == "preserve" || mode == "skip" {
+					if mode == "applied-lf" || mode == "preserve" || mode == "skip" || mode == "allocation sequential" {
 						status = "applied"
 					}
 					return obj{"type": "config_reload", "status": status, "diagnostics": []string{}}, true
@@ -166,7 +191,36 @@ func TestPopupSetupFlow(t *testing.T) {
 				}
 			}
 			beforeOps := 0
-			err = RunPickerWithSetup(context.Background(), lookup(env), &tty, func() (setup.Ops, error) { beforeOps++; return setup.RealOps(), nil })
+			allocationCase := strings.HasPrefix(mode, "allocation ")
+			allocationFile := filepath.Join(env["HERDR_PLUGIN_CONFIG_DIR"], "config.toml")
+			if allocationCase {
+				a.mu.Lock()
+				a.ws = append(a.ws, ws("new", 0, nil))
+				a.mu.Unlock()
+				value := `allocation = "invalid"`
+				if mode == "allocation sequential" || mode == "allocation after publish" {
+					value = `allocation = "sequential"`
+				}
+				if err := os.WriteFile(allocationFile, []byte(value), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = RunPickerWithSetup(context.Background(), lookup(env), &tty, func() (setup.Ops, error) {
+				beforeOps++
+				ops := setup.RealOps()
+				if mode == "allocation cleanup" {
+					ops.Remove = func(string) error { return os.ErrPermission }
+				}
+				if mode == "allocation after publish" {
+					ops.Rename = func(from, to string) error {
+						if err := os.Rename(from, to); err != nil {
+							return err
+						}
+						return os.WriteFile(allocationFile, []byte(`allocation = "invalid"`), 0600)
+					}
+				}
+				return ops, nil
+			})
 			if mode == "wrong-peer" {
 				if err == nil || tty.entered {
 					t.Fatal("wrong peer reached popup")
@@ -187,6 +241,20 @@ func TestPopupSetupFlow(t *testing.T) {
 				}
 			}
 			a.mu.Unlock()
+			if allocationCase {
+				if mode == "allocation sequential" {
+					if res != 1 || writes != 1 || bytes.Equal(data, original) || len(tty.keys) != 1 {
+						t.Fatalf("sequential Setup: reload=%d writes=%d", res, writes)
+					}
+					a.check(t, 3, -1, stateKey, "1:auto")
+					return
+				}
+				want := map[string]string{"allocation refused": "Invalid or unavailable plugin allocation config", "allocation cleanup": "not confirmed", "allocation after publish": "Config written; Refresh refused allocation config"}[mode]
+				if res != 0 || writes != 0 || bytes.Equal(data, original) == (mode == "allocation after publish") || !strings.Contains(tty.output.String(), want) {
+					t.Fatalf("allocation Setup: reload=%d writes=%d output=%q", res, writes, tty.output.String())
+				}
+				return
+			}
 			switch mode {
 			case "compatible":
 				if calls != 0 || beforeOps != 0 || res != 0 || !bytes.Equal(data, original) {

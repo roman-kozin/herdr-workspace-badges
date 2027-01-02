@@ -207,6 +207,7 @@ class ResetTests(unittest.TestCase):
                         result = 'Reset complete.'
                     stderr = (f'Reset target: {json.dumps(str(a.paths[0]))}\n'
                               f'Workspace roots: 2; pinned: {int(i < 2)}\n'
+                              'Allocation: random (manual CLI)\n'
                               'All pins in this session will be removed. Type RESET to continue:\n'
                               f'{result}\n').encode()
                     return (2 if fault == 'code' else int(i == 0), b'x' if fault == 'stdout' else b'',

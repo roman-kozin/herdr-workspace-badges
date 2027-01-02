@@ -27,6 +27,7 @@ type endpoint struct {
 	guard            func() bool
 	failed           bool
 	malformed        bool
+	allocation       allocationLoader
 }
 
 func localEndpoint(path string, peer int) (endpoint, error) {

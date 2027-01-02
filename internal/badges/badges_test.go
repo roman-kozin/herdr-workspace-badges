@@ -184,6 +184,26 @@ func TestGraphicalTieSetWithNumericPin(t *testing.T) {
 	}
 }
 
+func TestSequentialHolesAndNumericPins(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		ws := map[string]Workspace{"new": {State: NewRoot}, "pin": assigned(34, Pinned), "one": assigned(1, Auto)}
+		want := 2
+		if full {
+			for i := 2; i <= 32; i++ {
+				ws[strconv.Itoa(i)] = assigned(i, Auto)
+			}
+			want = 33
+		} else {
+			ws["three"] = assigned(3, Auto)
+		}
+		s := snapshot(ws)
+		got, err := ApplyWithPolicy(s, s, Change{Action: Reconcile}, func(int) int { t.Fatal("sequential drew randomness"); return 0 }, true)
+		if err != nil || got["new"] != (Assignment{want, Auto}) || got["pin"] != (Assignment{34, Pinned}) {
+			t.Fatalf("got %v, %v", got, err)
+		}
+	}
+}
+
 func TestMarker(t *testing.T) {
 	keys := []string{"wsb_01", "wsb_02", "wsb_03", "wsb_04", "wsb_05", "wsb_06", "wsb_07", "wsb_08"}
 	values := []string{"■", "▲", "◆", "▮"}

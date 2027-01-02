@@ -171,7 +171,7 @@ func (a *testAPI) serve(t *testing.T) map[string]string {
 			}()
 		}
 	}()
-	return map[string]string{"HERDR_SOCKET_PATH": path, "HERDR_PLUGIN_STATE_DIR": dir}
+	return map[string]string{"HERDR_SOCKET_PATH": path, "HERDR_PLUGIN_STATE_DIR": dir, "HERDR_PLUGIN_CONFIG_DIR": dir}
 }
 
 func invoke(env map[string]string, name, wid string, data obj) error {

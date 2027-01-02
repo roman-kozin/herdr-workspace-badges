@@ -3,6 +3,7 @@ package hook
 import (
 	"context"
 	"encoding/json"
+	"math/rand/v2"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -118,7 +119,7 @@ func OpenPopup(ctx context.Context, socket string, b PopupBinding, opened PopupT
 
 // Apply consumes the choice once. A zero Change is cancellation and performs
 // no RPC. Otherwise a fresh writer budget starts after the choice is complete.
-func (p *PopupSession) Apply(ctx context.Context, change badges.Change) (bool, error) {
+func (p *PopupSession) Apply(ctx context.Context, change badges.Change, approved ...bool) (bool, error) {
 	if p == nil || p.used.Swap(true) {
 		return false, errStale
 	}
@@ -145,8 +146,19 @@ func (p *PopupSession) Apply(ctx context.Context, change badges.Change) (bool, e
 		if !p.binding.matches(s) || !equal(p.expected, s) {
 			return errStale
 		}
+		var load allocationLoader
+		if change.Action == badges.Reset && e.allocation != nil {
+			mode, err := e.allocation()
+			if err != nil {
+				return err
+			}
+			if len(approved) != 1 || mode != approved[0] {
+				return errStale
+			}
+			load = func() (bool, error) { return mode, nil }
+		}
 		return e.applyPlan(ctx, nil, s, func(s snapshot) ([]patch, bool) {
-			patches, warn := planAssignments(s, nil, change)
+			patches, warn := planWithChoice(s, nil, change, rand.IntN, load)
 			changed = len(patches) != 0
 			return patches, warn
 		}, change.Action == badges.Reset, true)

@@ -3,6 +3,8 @@ package hook
 import (
 	"context"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -56,6 +58,7 @@ func TestPopupMetadataRPCAttempts(t *testing.T) {
 		{"decline swap", swap, []string{home, right, "\r", "n"}, false, false, false},
 		{"decline reset", reset, []string{end, down, down, "\r", "R", "\r"}, false, false, false},
 		{"invalid reset", reset, []string{end, down, down, "\r", "R", "x"}, false, false, false},
+		{"sequential Reset", "Allocation: sequential", []string{end, down, down, "\r", "R", "E", "S", "E", "T", "\r"}, false, true, false},
 		{"busy Action", "", nil, true, false, false},
 		{"positive Pin", "Blue square · Available", []string{home, "\r"}, false, true, false},
 	} {
@@ -99,6 +102,11 @@ func TestPopupMetadataRPCAttempts(t *testing.T) {
 				}
 			} else {
 				env := pickerEnv(b, true)
+				if tc.name == "sequential Reset" {
+					if err := os.WriteFile(filepath.Join(env["HERDR_PLUGIN_CONFIG_DIR"], "config.toml"), []byte(`allocation = "sequential"`), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
 				value, err := encodePopupBinding(b)
 				if err != nil {
 					t.Fatal(err)
@@ -109,6 +117,13 @@ func TestPopupMetadataRPCAttempts(t *testing.T) {
 				sizeFailure := tc.name == "numeric navigation then size failure"
 				if (err != nil) != sizeFailure || sizeFailure && !strings.Contains(err.Error(), "terminal too small") || !tty.restored || len(tty.keys) != 0 {
 					t.Fatalf("picker: %v, restored=%t, unused keys=%d", err, tty.restored, len(tty.keys))
+				}
+				if tc.prompt == reset && !strings.Contains(tty.output.String(), "Allocation: random") {
+					t.Fatal("random Reset mode missing from confirmation")
+				}
+				if tc.name == "sequential Reset" {
+					a.check(t, 1, -1, stateKey, "1:auto")
+					a.check(t, 0, -1, stateKey, "2:auto")
 				}
 				if !strings.Contains(tty.output.String(), tc.prompt) {
 					t.Fatalf("picker never displayed %q", tc.prompt)

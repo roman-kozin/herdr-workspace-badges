@@ -164,22 +164,31 @@ func runPicker(ctx context.Context, env func(string) string, tty popup.Terminal,
 	if err != nil {
 		return err
 	}
+	session.endpoint.allocation = managedAllocation(env)
 	if ops != nil && session.expected.version == "0.9.5" {
 		if !b.Setup || b.Config == "" {
 			return showSetupError(tty, "Config target could not be verified.", "Use manual Setup.")
 		}
-		ready, err := session.runSetup(ctx, tty, ops)
+		ready, err := session.runSetup(ctx, tty, ops, env("HERDR_PLUGIN_CONFIG_DIR"))
 		if err != nil || !ready {
 			return err
 		}
 	}
-	choice, err := popup.Choose(tty, view)
+	var sequential bool
+	choice, err := popup.Choose(tty, view, func() (string, error) {
+		mode, err := session.endpoint.allocation()
+		sequential = mode
+		if mode {
+			return "sequential", err
+		}
+		return "random", err
+	})
 	if err != nil {
 		return err
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	_, err = session.Apply(ctx, choice)
+	_, err = session.Apply(ctx, choice, sequential)
 	return err
 }

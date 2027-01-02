@@ -47,6 +47,18 @@ In the picker:
 
 Move with the arrow keys, **Enter** to select, **Esc** to cancel. The popup needs at least 52 columns × 12 rows. You can also open it from a terminal by running the `change-badge` command above.
 
+### Choose how automatic badges are assigned
+
+Run `herdr plugin config-dir herdr-workspace-badges` in the intended Herdr profile to find the plugin's config directory. To use the lowest free slot instead of balanced random selection, create or edit `config.toml` there manually:
+
+```toml
+allocation = "sequential"
+```
+
+Use `allocation = "random"` (or omit the setting or file) to balance colors and shapes and choose randomly among ties. Changes apply to the next managed operation that needs a new badge, without reloading Herdr. Existing badges and pins stay put. Popup Reset shows the selected mode and reassigns all badges after confirmation. The standalone `reset` and the Refresh performed by standalone `setup` always use random allocation.
+
+This is the plugin's own file, not Herdr's main `config.toml`. If the setting is invalid or the file cannot be safely read, correct it before retrying an operation that needs to assign badges.
+
 ### If badges look wrong
 
 Use **Refresh** first: it keeps your assignments and pins and only redraws the badges. **Reset** is stronger — it redistributes all badges and removes all pins in that session.

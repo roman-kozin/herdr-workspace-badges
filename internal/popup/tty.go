@@ -22,7 +22,7 @@ type Terminal interface {
 
 // Choose returns one intent, or a zero Change on cancellation or error.
 // A restore failure invalidates even a confirmed choice.
-func Choose(t Terminal, v View) (choice badges.Change, err error) {
+func Choose(t Terminal, v View, resetMode ...func() (string, error)) (choice badges.Change, err error) {
 	m, err := makeMenu(v)
 	if err != nil {
 		return choice, err
@@ -44,7 +44,7 @@ func Choose(t Terminal, v View) (choice badges.Change, err error) {
 	}
 	cursor, action, top := m.cursor, -1, 0
 	var pending badges.Change
-	var typed string
+	var typed, allocation string
 	for {
 		cols, height, err := t.Size()
 		if err != nil {
@@ -67,6 +67,9 @@ func Choose(t Terminal, v View) (choice badges.Change, err error) {
 			lines = append(lines, m.swapPrompt(cursor, cols)...)
 		case badges.Reset:
 			lines = append(lines, m.resetPrompt()...)
+			if allocation != "" {
+				lines = append(lines, "Allocation: "+allocation)
+			}
 			lines = append(lines, "> "+typed)
 		default:
 			lines = append(lines, m.grid(layout, cursor, action, top)...)
@@ -131,6 +134,12 @@ func Choose(t Terminal, v View) (choice badges.Change, err error) {
 			}
 			switch selected.Action {
 			case badges.Swap, badges.Reset:
+				if selected.Action == badges.Reset && len(resetMode) != 0 {
+					allocation, err = resetMode[0]()
+					if err != nil {
+						return choice, err
+					}
+				}
 				pending = selected
 			case badges.Pin, badges.Unpin:
 				return selected, nil

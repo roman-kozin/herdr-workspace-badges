@@ -186,7 +186,7 @@ func runConfigCommand(in io.Reader, out io.Writer, tty func() bool, env func(str
 		if err := refresh(socket); err != nil {
 			return fmt.Errorf("%s: config %s but session refresh failed; run Refresh manually for the original session: %w", command, tomlResult, setup.QuotedCause(err))
 		}
-		if _, err := fmt.Fprintln(out, "setup: session refreshed."); err != nil {
+		if _, err := fmt.Fprintln(out, "setup: session refreshed. Allocation: random (manual CLI)."); err != nil {
 			return fmt.Errorf("setup: session refreshed; output failed: %w", setup.QuotedCause(err))
 		}
 	}

@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func pickerEnv(b PopupBinding, entry bool) map[string]string {
-	env := map[string]string{"HERDR_SOCKET_PATH": b.Socket, "HERDR_PLUGIN_ID": popupPlugin}
+	env := map[string]string{"HERDR_SOCKET_PATH": b.Socket, "HERDR_PLUGIN_ID": popupPlugin,
+		"HERDR_PLUGIN_CONFIG_DIR": filepath.Dir(b.Socket)}
 	source, correlation := "keybinding", "keybinding"
 	env["HERDR_PLUGIN_ACTION_ID"] = popupAction
 	if entry {

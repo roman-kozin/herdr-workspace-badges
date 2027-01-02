@@ -58,7 +58,7 @@ func TestRetirementCleanupFaults(t *testing.T) {
 						a.ws, a.ps = a.ws[:1], []obj{}
 						return "workspace_not_found", true
 					case fault == "disappeared" && method == "pane.report_metadata":
-						a.ws[1]["pane_count"], a.ps = 0, nil
+						a.ws[1]["pane_count"], a.ps = 0, []obj{}
 						return "pane_not_found", true
 					case fault == "unknown" && method == "pane.report_metadata":
 						return dropReply{}, true
@@ -88,6 +88,9 @@ func TestRetirementCleanupFaults(t *testing.T) {
 			} else {
 				if err == nil || !strings.Contains(err.Error(), "partial or unknown") {
 					t.Fatalf("expected incomplete transfer, got %v", err)
+				}
+				if (fault == "disappeared" || fault == "retired workspace disappeared") && !strings.Contains(err.Error(), "state reread, no rollback") {
+					t.Fatalf("expected STOP after valid readback, got %v", err)
 				}
 				if fault == "retired workspace disappeared" {
 					refreshJournal(t, a, "workspace.report_metadata")

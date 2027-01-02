@@ -230,14 +230,12 @@ def exercise(a, b, binary, env, deadline, state):
     driver.control(b, bs, bp, wid, pid)
     before_b = reset.expected(bs, bp, bpin)
 
-    def blank_a(slot):
+    def blank_a():
         wid, pid = driver.create(a, spaces, panes, None)
         driver.control(a, spaces, panes, wid, pid)
-        before = reset.expected(spaces, panes, pinned)
-        spaces[wid] = (slot, spaces[wid][1])
-        return before, reset.expected(spaces, panes, pinned)
+        return wid, reset.expected(spaces, panes, pinned)
 
-    def check_phase(label, command, action, before_a, after_a, *, reply=b"", want=None, mode=0o600, drift=False):
+    def check_phase(label, command, action, before_a, after_a, *, reply=b"", want=None, mode=0o600, drift=False, allocated=None):
         cli_env = dict(env, HERDR_CONFIG_PATH=str(path))
         if command == "setup":
             cli_env["HERDR_SOCKET_PATH"] = str(a.paths[0])
@@ -264,7 +262,7 @@ def exercise(a, b, binary, env, deadline, state):
         else:
             result = f"{command}: {'no changes needed' if action == 'KEEP' else 'config updated'}.\n".encode()
             if command == "setup":
-                result += b"setup: session refreshed.\n"
+                result += b"setup: session refreshed. Allocation: random (manual CLI).\n"
         cli_ok = (code, out, err) == (int(reply == b"NO\n" or drift), b"", text + result)
         final = contents(root, folder, {path.name, lock})
         target = final.get(path.name)
@@ -283,14 +281,29 @@ def exercise(a, b, binary, env, deadline, state):
             old = initial.get(path.name)
             driver.require(old is None or target[2] != old[2], "update-not-replaced")
         print(f"PASS {label}: TOML readback", flush=True)
-        driver.require(read() == (after_a, before_b), "metadata-after")
+        observed, other = read()
+        if allocated is not None:
+            used = [slot for slot, _ in spaces.values() if slot is not None]
+            def rank(slot):
+                return (sum((old - 1) % 8 == (slot - 1) % 8 for old in used),
+                        sum((old - 1) // 8 == (slot - 1) // 8 for old in used))
+
+            free = [slot for slot in range(1, 33) if slot not in used]
+            best = min(map(rank, free))
+            selected = next((slot for slot in free if rank(slot) == best and observed == reset.expected(
+                {**spaces, allocated: (slot, spaces[allocated][1])}, panes, pinned)), None)
+            driver.require(selected is not None, "metadata-allocation")
+            spaces[allocated] = (selected, spaces[allocated][1])
+            after_a = reset.expected(spaces, panes, pinned)
+        driver.require((observed, other) == (after_a, before_b), "metadata-after")
         print(f"PASS {label}: A/B metadata and empty registry readback", flush=True)
         driver.require(cli_ok, "cli-contract")
 
-    before, after = blank_a(1)
+    new, before = blank_a()
     check_phase("setup-cancel", "setup", "INSERT", before, before, reply=b"NO\n")
-    check_phase("setup-create", "setup", "INSERT", before, after, reply=b"YES\n",
+    check_phase("setup-create", "setup", "INSERT", before, before, reply=b"YES\n", allocated=new,
                 want=SKELETON.replace(b'"state_icon"', b'"state_icon"' + BLOCK))
+    after = reset.expected(spaces, panes, pinned)
     update = SKELETON + b"# preserved update comment\n"
     path.write_bytes(update)
     path.chmod(0o640)
@@ -299,8 +312,9 @@ def exercise(a, b, binary, env, deadline, state):
     path.write_bytes(update)
     check_phase("setup-update", "setup", "INSERT", after, after, reply=b"YES\n", mode=0o640,
                 want=update.replace(b'"state_icon"', b'"state_icon"' + BLOCK))
-    before, after = blank_a(2)
-    check_phase("setup-noop-refresh", "setup", "KEEP", before, after)
+    new, before = blank_a()
+    check_phase("setup-noop-refresh", "setup", "KEEP", before, before, allocated=new)
+    after = reset.expected(spaces, panes, pinned)
     custom = (SKELETON + OVERRIDE).replace(b'"state_icon"', CUSTOM + b'"state_icon"')
     path.write_bytes(custom)
     check_phase("resetup", "resetup", "RESTYLE", after, after, reply=b"YES\n", mode=0o640,

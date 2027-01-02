@@ -47,7 +47,7 @@ func planAssignments(s snapshot, e *event, change badges.Change) ([]patch, bool)
 	return planWithChoice(s, e, change, rand.IntN)
 }
 
-func planWithChoice(s snapshot, e *event, change badges.Change, choose func(int) int) ([]patch, bool) {
+func planWithChoice(s snapshot, e *event, change badges.Change, choose func(int) int, loaders ...allocationLoader) ([]patch, bool) {
 	refresh := e == nil
 	roots, _ := workspaceRoots(s)
 	assignments := make(map[string]badges.Assignment)
@@ -150,15 +150,25 @@ func planWithChoice(s snapshot, e *event, change badges.Change, choose func(int)
 			return nil, true
 		}
 	}
+	needsAllocation := change.Action == badges.Reset
 	for id, w := range s.spaces {
 		if roots[id] == id && assignments[id].Slot == 0 {
 			if (!refresh && !e.newRoot(w) && !promoted[id]) || len(w.Tokens) > maxTokens-2 {
 				return nil, true
 			}
 			input.Workspaces[id] = badges.Workspace{State: badges.NewRoot}
+			needsAllocation = needsAllocation || change.Action == badges.Reconcile
 		}
 	}
-	result, err := badges.ApplyWithChoice(input, input, change, choose)
+	sequential := false
+	if needsAllocation && len(loaders) != 0 && loaders[0] != nil {
+		var err error
+		sequential, err = loaders[0]()
+		if err != nil {
+			return nil, true
+		}
+	}
+	result, err := badges.ApplyWithPolicy(input, input, change, choose, sequential)
 	if err != nil {
 		return nil, true
 	}

@@ -153,7 +153,7 @@ class ReadbackTests(unittest.TestCase):
                 if label == 'setup-create':
                     target.write_bytes(setup.SKELETON.replace(b'"state_icon"', b'"state_icon"' + setup.BLOCK))
                     target.chmod(0o600)
-                    return 0, b'', prompt + b'setup: config updated.\nsetup: session refreshed.\n'
+                    return 0, b'', prompt + b'setup: config updated.\nsetup: session refreshed. Allocation: random (manual CLI).\n'
                 self.assertEqual(label, 'setup-drift')
                 self.assertTrue(target.read_bytes().endswith(b'# external drift\n'))
                 target.write_bytes(b'bad write by fake child')

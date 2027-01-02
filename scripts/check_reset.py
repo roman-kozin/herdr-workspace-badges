@@ -40,6 +40,7 @@ def fixture(s, count):
 
 def prompt_bytes(path, pins):
     return (f'Reset target: {json.dumps(str(path))}\nWorkspace roots: 2; pinned: {pins}\n'
+            'Allocation: random (manual CLI)\n'
             'All pins in this session will be removed. Type RESET to continue:\n').encode()
 
 

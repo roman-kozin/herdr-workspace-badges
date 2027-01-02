@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"time"
@@ -44,6 +45,7 @@ func runWithYield(env func(string) string, parent int, yield func(context.Contex
 	if err != nil {
 		return err
 	}
+	e.allocation = managedAllocation(env)
 	if event.name == "startup" {
 		return e.withLockedSnapshot(ctx, true, func(s snapshot) error { return e.reconcile(ctx, &event, s) })
 	}
@@ -98,10 +100,14 @@ func runWithYield(env func(string) string, parent int, yield func(context.Contex
 
 // Refresh handles the validated Plugin Action in one confirmed local session.
 // The caller supplies the intended socket and expected parent PID.
-func Refresh(ctx context.Context, socket string, peer int) error {
-	return manual(ctx, socket, peer, false, true, func(s snapshot) ([]patch, bool) {
-		return planAssignments(s, nil, badges.Change{Action: badges.Reconcile})
-	})
+func Refresh(ctx context.Context, socket string, peer int, env ...func(string) string) error {
+	var load allocationLoader
+	if len(env) != 0 {
+		load = managedAllocation(env[0])
+	}
+	planner, allocationErr := reconcilePlanner(nil, load)
+	err := manual(ctx, socket, peer, false, true, planner)
+	return allocationFailure(err, allocationErr)
 }
 
 func manual(ctx context.Context, socket string, peer int, discover, notify bool, planner func(snapshot) ([]patch, bool)) error {
@@ -148,9 +154,35 @@ func (e *endpoint) withLockedSnapshot(ctx context.Context, notify bool, apply fu
 }
 
 func (e *endpoint) reconcile(ctx context.Context, event *event, s snapshot) error {
-	return e.applyPlan(ctx, event, s, func(s snapshot) ([]patch, bool) {
-		return planAssignments(s, event, badges.Change{Action: badges.Reconcile})
-	}, false, false)
+	planner, allocationErr := reconcilePlanner(event, e.allocation)
+	err := e.applyPlan(ctx, event, s, planner, false, false)
+	return allocationFailure(err, allocationErr)
+}
+
+func reconcilePlanner(event *event, load allocationLoader) (func(snapshot) ([]patch, bool), *error) {
+	var failure error
+	return func(s snapshot) ([]patch, bool) {
+		failure = nil
+		return planWithChoice(s, event, badges.Change{Action: badges.Reconcile}, rand.IntN, func() (bool, error) {
+			if load == nil {
+				return false, nil
+			}
+			mode, err := load()
+			failure = err
+			return mode, err
+		})
+	}, &failure
+}
+
+func allocationFailure(err error, failure *error) error {
+	if *failure != nil && errors.Is(err, errUnresolved) {
+		// Preserve an incomplete-write diagnostic from an earlier attempt.
+		if err != errUnresolved {
+			return errors.Join(err, *failure)
+		}
+		return *failure
+	}
+	return err
 }
 
 func (e *endpoint) applyPlan(ctx context.Context, event *event, s snapshot, planner func(snapshot) ([]patch, bool), reset, checkFocus bool) error {

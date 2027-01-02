@@ -31,7 +31,7 @@ def frame(mode='list', target=HEADING[0], typed='', *, top=4, clear=True, detail
     body = {
         'list': [*grid, *menu_tail],
         'swap': [screen.SWAP, 'Other: w2', '', 'Current: ' + current, 'Requested: Green square', *screen.SWAP_WARNING],
-        'reset': ['Reset all badges in this session?', counts, '', screen.LOSS, '', screen.RESET, '> ' + typed],
+        'reset': ['Reset all badges in this session?', counts, '', screen.LOSS, '', screen.RESET, 'Allocation: random', '> ' + typed],
     }[mode]
     lines = [f'{target} · {current}', screen.WARNING, *body]
     width = 90
@@ -130,14 +130,14 @@ class ScreenTests(unittest.TestCase):
         self.assertFalse(s.ready(*HEADING, 'list', 0))
         self.assertTrue(s.ready(*HEADING, 'reset', 0, transition=transition))
         transition = s.clock
-        update = BEGIN + at(13, 18, 'RE') + END
+        update = BEGIN + at(14, 18, 'RE') + END
         s.feed(update[:-1])
         self.assertFalse(s.ready(*HEADING, 'reset', 0, transition=transition, typed='RE'))
         s.feed(update[-1:])
         self.assertTrue(s.ready(*HEADING, 'reset', 0, transition=transition, typed='RE'))
         transition = s.clock
         self.assertFalse(s.ready(*HEADING, 'reset', 0, transition=transition, typed='RE'))
-        s.feed(BEGIN + at(13, 20, 'SET') + END)
+        s.feed(BEGIN + at(14, 20, 'SET') + END)
         self.assertTrue(s.ready(*HEADING, 'reset', 0, transition=transition, typed='RESET'))
 
 
@@ -173,12 +173,12 @@ class TrialGateTests(unittest.TestCase):
                 if data == b'choose':
                     client.screen.feed(frame('reset', clear=False))
                 else:
-                    client.screen.feed(BEGIN + at(13, 18, 'RE') + END)
+                    client.screen.feed(BEGIN + at(14, 18, 'RE') + END)
 
         def send_b(data):
             if data == b'SET':
                 for client in clients[1:] if variant == 'mixed-stale' else clients:
-                    client.screen.feed(BEGIN + at(13, 20, 'SET') + END)
+                    client.screen.feed(BEGIN + at(14, 20, 'SET') + END)
 
         a.send.side_effect, b.send.side_effect = send_a, send_b
         mixed = variant.startswith('mixed')

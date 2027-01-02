@@ -84,7 +84,7 @@ func runWithConfigIO(argv []string, env func(string) string, parent int, in io.R
 		if argv[1] == "clear" {
 			return hook.Clear(context.Background(), env("HERDR_SOCKET_PATH"), parent, false)
 		}
-		return hook.Refresh(context.Background(), env("HERDR_SOCKET_PATH"), parent)
+		return hook.Refresh(context.Background(), env("HERDR_SOCKET_PATH"), parent, env)
 	default:
 		return errors.New("expected a Herdr hook, Refresh/Clear action, doctor, clear [--all], or reset")
 	}
@@ -103,7 +103,7 @@ func runReset(in io.Reader, out io.Writer, ttyCheck func() bool, socket string) 
 		return errors.New("Reset requires a terminal on stdin; no metadata written")
 	}
 	changed, err := hook.ResetCLI(context.Background(), socket, func(roots, pins int) error {
-		if _, err := fmt.Fprintf(out, "Reset target: %q\nWorkspace roots: %d; pinned: %d\nAll pins in this session will be removed. Type RESET to continue:\n", socket, roots, pins); err != nil {
+		if _, err := fmt.Fprintf(out, "Reset target: %q\nWorkspace roots: %d; pinned: %d\nAllocation: random (manual CLI)\nAll pins in this session will be removed. Type RESET to continue:\n", socket, roots, pins); err != nil {
 			return errors.New("could not display Reset confirmation; no metadata written")
 		}
 		return resetConfirmation(in)

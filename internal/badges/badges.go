@@ -76,6 +76,11 @@ func Apply(expected, current Snapshot, change Change) (map[string]Assignment, er
 
 // ApplyWithChoice uses a deterministic representative when choose is nil.
 func ApplyWithChoice(expected, current Snapshot, change Change, choose func(int) int) (map[string]Assignment, error) {
+	return ApplyWithPolicy(expected, current, change, choose, false)
+}
+
+// ApplyWithPolicy optionally assigns the lowest free positive slot.
+func ApplyWithPolicy(expected, current Snapshot, change Change, choose func(int) int, sequential bool) (map[string]Assignment, error) {
 	if !expected.Complete || !current.Complete || current.Session == "" {
 		return nil, fmt.Errorf("unverified or incomplete snapshot")
 	}
@@ -138,7 +143,10 @@ func ApplyWithChoice(expected, current Snapshot, change Change, choose func(int)
 				}
 			}
 		}
-		slot, full := 33, false
+		slot, full := 33, sequential
+		if sequential {
+			slot = 1
+		}
 		for _, id := range pending {
 			selected := 0
 			if !full {
